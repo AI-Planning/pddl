@@ -13,7 +13,7 @@
 """This modules implements PDDL terms."""
 
 import functools
-from typing import AbstractSet, Any, Collection, Optional
+from typing import AbstractSet, Any, Collection, Mapping, Optional, cast
 
 from pddl.custom_types import name as name_type
 from pddl.custom_types import namelike, parse_name, to_type
@@ -147,3 +147,18 @@ class Variable(Term):
     def with_type_tags(self, type_tags: Optional[Collection[namelike]]) -> "Variable":
         """Return a new variable with the given type tags."""
         return Variable(self._name, type_tags=type_tags)
+
+
+def instantiate_term(
+    term: Term,
+    mapping: Mapping[Variable, Term],
+) -> Term:
+    """Instantiate a term, recursing into object function terms."""
+    if isinstance(term, Variable) and term in mapping:
+        return mapping[term]
+
+    instantiate = getattr(term, "instantiate", None)
+    if instantiate is not None:
+        return cast(Term, instantiate(mapping))
+
+    return term

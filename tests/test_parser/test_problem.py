@@ -28,8 +28,10 @@ from pddl.logic.functions import (
     Minus,
     NumericFunction,
     NumericValue,
+    Plus,
     UnaryMinus,
 )
+from pddl.logic.predicates import EqualTo as ObjectEqualTo
 from pddl.logic.temporal import TimedInitialLiteral
 from pddl.logic.terms import Constant
 from pddl.parser.domain import DomainParser
@@ -393,3 +395,187 @@ def test_parse_invalid_init_element() -> None:
     """)
     with pytest.raises(ParseError):
         ProblemParser()(problem_str)
+
+
+def test_parse_object_fluent_initialization() -> None:
+    """Parse object-valued initialization."""
+    problem_str = dedent("""
+    (define (problem test-problem)
+        (:domain test-domain)
+        (:requirements :typing :fluents)
+        (:objects p - package l - location)
+        (:init (= (location-of p) l))
+        (:goal (at p l)))
+    """)
+    problem = ProblemParser()(problem_str)
+    assert str(problem).count("(= (location-of p) l)") == 1
+
+
+def test_problem_numeric_equality_uses_domain_context() -> None:
+    """With a domain, (= (a o) (b o)) must become numeric comparison."""
+    domain = DomainParser()(
+        dedent("""
+    (define (domain test)
+        (:requirements :strips :typing :numeric-fluents)
+        (:types t)
+        (:predicates (p ?x - t))
+        (:functions (a ?x - t) (b ?x - t))
+    )
+    """)
+    )
+    problem = ProblemParser(domain=domain)(
+        dedent("""
+    (define (problem p)
+        (:domain test)
+        (:objects o - t)
+        (:init (= (a o) 0) (= (b o) 0))
+        (:goal (= (a o) (b o))))
+    """)
+    )
+    assert isinstance(problem.goal, EqualTo)
+
+
+def test_problem_object_equality_uses_domain_context() -> None:
+    """With a domain, object-fluent equality stays object equality."""
+    domain = DomainParser()(
+        dedent("""
+    (define (domain test)
+        (:requirements :strips :typing :object-fluents :equality)
+        (:types t loc)
+        (:predicates (p ?x - t))
+        (:functions (loc-of ?x - t) - loc)
+    )
+    """)
+    )
+    problem = ProblemParser(domain)(
+        dedent("""
+    (define (problem p)
+        (:domain test)
+        (:objects o - t l - loc)
+        (:init (= (loc-of o) l))
+        (:goal (= (loc-of o) l)))
+    """)
+    )
+    assert isinstance(problem.goal, ObjectEqualTo)
+
+
+def test_equality_numeric_expression_in_goal() -> None:
+    """Test that an arithmetic expression on the left of numeric equality is parsed."""
+    problem_str = dedent("""
+    (define (problem p)
+        (:domain test)
+        (:init (= (f) 0))
+        (:goal (= (+ (f) 1) 2))
+    )
+    """)
+    problem = ProblemParser()(problem_str)
+    assert problem.goal == EqualTo(
+        Plus(NumericFunction("f"), NumericValue(1)), NumericValue(2)
+    )
+
+
+def test_problem_with_domain_action_costs_total_cost_init():
+    """Test that problem parses `total-cost` with :action-costs req."""
+    domain = DomainParser()("""
+    (define (domain d)
+        (:requirements :action-costs)
+        (:functions (total-cost))
+    )
+    """)
+    problem = ProblemParser(domain=domain)("""
+    (define (problem p)
+        (:domain d)
+        (:init (= (total-cost) 0))
+        (:goal (and))
+        (:metric minimize (total-cost))
+    )
+    """)
+    assert problem.init
+
+
+def test_problem_parser_does_not_leak_objects_between_problems() -> None:
+    """Test that a reused parser does not resolve objects from a previous problem."""
+    domain = DomainParser()(
+        dedent("""
+        (define (domain test-domain)
+            (:requirements :typing :object-fluents)
+            (:types t)
+            (:constants c - t)
+            (:predicates (p ?x - t))
+            (:functions (loc) - t))
+        """)
+    )
+    parser = ProblemParser(domain=domain)
+
+    parser(
+        dedent("""
+        (define (problem p1)
+            (:domain test-domain)
+            (:objects box1 - t)
+            (:init (= (loc) box1))
+            (:goal (p box1)))
+        """)
+    )
+
+    with pytest.raises(
+        PDDLParsingError,
+        match="Name 'box1' is neither a constant nor an object function.",
+    ):
+        parser(
+            dedent("""
+            (define (problem p2)
+                (:domain test-domain)
+                (:init (= (loc) box1))
+                (:goal (p box1)))
+            """)
+        )
+
+
+def test_problem_parser_does_not_leak_type_tags_between_problems() -> None:
+    """Test that a reused standalone parser does not leak object type tags."""
+    parser = ProblemParser()
+
+    parser(
+        dedent("""
+        (define (problem p1)
+            (:domain d)
+            (:objects box1 - t)
+            (:init (= (loc) box1))
+            (:goal (and)))
+        """)
+    )
+
+    problem = parser(
+        dedent("""
+        (define (problem p2)
+            (:domain d)
+            (:init (= (loc) box1))
+            (:goal (and)))
+        """)
+    )
+
+    init_el = next(iter(problem.init))
+    assert isinstance(init_el, ObjectEqualTo)
+    assert init_el.right.type_tags == frozenset()
+
+
+def test_parse_init_object_equality_without_equality() -> None:
+    """Test that :init object equality does not require :equality."""
+    domain = DomainParser()("""
+        (define (domain test-domain)
+            (:requirements :typing :object-fluents)
+            (:types t)
+            (:constants c - t)
+            (:functions (loc) - t)
+        )
+    """)
+
+    problem = ProblemParser(domain=domain)("""
+        (define (problem p)
+            (:domain test-domain)
+            (:init (= (loc) c))
+            (:goal (and))
+        )
+    """)
+
+    assert isinstance(next(iter(problem.init)), ObjectEqualTo)

@@ -28,6 +28,7 @@ from pddl.exceptions import (
 from pddl.logic.base import And, ExistsCondition, ForallCondition, Not
 from pddl.logic.effects import Forall, When
 from pddl.logic.functions import (
+    Assign,
     BinaryFunction,
     DurationVariable,
     GreaterEqualThan,
@@ -35,8 +36,12 @@ from pddl.logic.functions import (
     Minus,
     NumericFunction,
     NumericValue,
+    ObjectAssign,
+    ObjectFunction,
     UnaryMinus,
+    Undefined,
 )
+from pddl.logic.functions import EqualTo as FunctionEqualTo
 from pddl.logic.predicates import EqualTo, Predicate
 from pddl.logic.temporal import (
     Duration,
@@ -45,9 +50,10 @@ from pddl.logic.temporal import (
     TimedEffect,
     TimeSpecifier,
 )
-from pddl.logic.terms import Variable
-from pddl.parser.domain import DomainParser
+from pddl.logic.terms import Constant, Variable
+from pddl.parser.domain import DomainParser, DomainTransformer
 from pddl.parser.symbols import Symbols
+from pddl.requirements import Requirements
 from tests.conftest import TEXT_SYMBOLS
 
 
@@ -475,7 +481,7 @@ def test_variables_types_propagated_in_derived_predicate_complex_condition() -> 
     """Test that variables occurring in definition of derived predicate propagated in its complex condition."""
     domain_str = dedent("""
     (define (domain samevariabledifferent)
-        (:requirements :typing :equality :quantified-preconditions)
+        (:requirements :typing :equality :quantified-preconditions :numeric-fluents)
         (:types mytype mytype2 mytype3)
         (:predicates
            (P ?v - mytype)
@@ -1257,7 +1263,7 @@ def test_duration_variable_not_allowed_in_classical_action() -> None:
             :effect (increase (f) ?duration))
     )
     """)
-    with pytest.raises(ParseError):
+    with pytest.raises(PDDLParsingError, match="only valid in durative"):
         DomainParser()(domain_str)
 
 
@@ -1536,3 +1542,803 @@ def test_action_without_precondition_or_effect(
     assert (action.precondition is not None) == has_precondition
     assert (action.effect is not None) == has_effect
     assert DomainParser()(str(domain)) == domain
+
+
+def test_variable_name_with_duration_prefix():
+    """Test parsing to allow prefix's of ?duration (e.g., ?duration-limit)."""
+    domain_str = dedent("""
+    (define (domain test)
+        (:requirements :typing :equality)
+        (:types t)
+        (:predicates (p ?x - t))
+        (:action a
+            :parameters (?duration-limit - t ?y - t)
+            :precondition (= ?duration-limit ?y)
+            :effect (p ?duration-limit)
+        )
+    )
+    """)
+    domain = DomainParser()(domain_str)
+    action = next(iter(domain.actions))
+    assert isinstance(action.parameters[0], Variable)
+
+
+def test_parse_object_fluents() -> None:
+    """Parse object fluent declarations, terms, and assignments."""
+    domain_str = dedent("""
+    (define (domain logistics)
+        (:requirements :strips :typing :fluents :equality) ; object equality on (location-of ...) requires :equality
+        (:types package location)
+        (:predicates (at ?p - package ?l - location))
+        (:functions (location-of ?p - package) - location)
+        (:action move
+            :parameters (?p - package ?from - location ?to - location)
+            :precondition (and
+                (at ?p ?from)
+                (= (location-of ?p) ?from))
+            :effect (and
+                (not (at ?p ?from))
+                (at ?p ?to)
+                (assign (location-of ?p) ?to))
+        )
+    )
+    """)
+    domain = DomainParser()(domain_str)
+    action = next(iter(domain.actions))
+    assert "assign (location-of ?p) ?to" in str(action.effect)
+
+
+def test_parse_object_fluent_undefined() -> None:
+    """Parse undefined object assignment."""
+    domain_str = dedent("""
+    (define (domain logistics)
+        (:requirements :strips :typing :fluents)
+        (:types package location)
+        (:predicates (at ?p - package ?l - location))
+        (:functions (location-of ?p - package) - location)
+        (:action clear
+            :parameters (?p - package ?l - location)
+            :precondition (at ?p ?l)
+            :effect (assign (location-of ?p) undefined)
+        )
+    )
+    """)
+    domain = DomainParser()(domain_str)
+    action = next(iter(domain.actions))
+    assert "undefined" in str(action.effect)
+
+
+def test_numeric_equality_with_function_terms() -> None:
+    """Numeric function terms must resolve to numeric equality."""
+    domain_str = dedent("""
+    (define (domain test)
+        (:requirements :strips :typing :numeric-fluents)
+        (:types t)
+        (:predicates (p ?x - t))
+        (:functions (x ?v - t))
+        (:action a
+            :parameters (?v - t)
+            :precondition (= (x ?v) (x ?v))
+            :effect (p ?v)
+        )
+    )
+    """)
+    domain = DomainParser()(domain_str)
+    action = next(iter(domain.actions))
+    assert isinstance(action.precondition, FunctionEqualTo)
+
+
+def test_numeric_assignment_with_function_rhs() -> None:
+    """Numeric assignment with a function RHS must not parse as object assignment."""
+    domain_str = dedent("""
+    (define (domain test)
+        (:requirements :strips :typing :numeric-fluents)
+        (:types t)
+        (:predicates (p ?x - t))
+        (:functions (f ?x - t) (g ?x - t))
+        (:action a
+            :parameters (?x - t)
+            :precondition (p ?x)
+            :effect (assign (f ?x) (g ?x))
+        )
+    )
+    """)
+    domain = DomainParser()(domain_str)
+    action = next(iter(domain.actions))
+    assert isinstance(action.effect, Assign)
+
+
+def test_numeric_equality_with_bare_zero_arity_functions() -> None:
+    """Bare zero-arity numeric f-heads are legal in equality."""
+    domain_str = dedent("""
+    (define (domain test)
+        (:requirements :strips :typing :numeric-fluents)
+        (:types t)
+        (:predicates (p ?x - t))
+        (:functions (n) (m))
+        (:action a
+            :parameters (?x - t)
+            :precondition (= n m)
+            :effect (p ?x))
+    )
+    """)
+    domain = DomainParser()(domain_str)
+    action = next(iter(domain.actions))
+    assert isinstance(action.precondition, FunctionEqualTo)
+
+
+def test_numeric_equality_rejects_object_constant() -> None:
+    """A declared object constant must not be coerced into a numeric fluent."""
+    domain_str = dedent("""
+    (define (domain test)
+        (:requirements :strips :typing :numeric-fluents)
+        (:types t)
+        (:constants c - t)
+        (:predicates (p ?x - t))
+        (:functions (n))
+        (:action a
+            :parameters (?x - t)
+            :precondition (= (n) c)
+            :effect (p ?x))
+    )
+    """)
+    with pytest.raises(
+        PDDLParsingError,
+        match="Constant 'c' cannot be used in a numeric expression.",
+    ):
+        DomainParser()(domain_str)
+
+
+def test_numeric_assign_rejects_object_fluent_value() -> None:
+    """An object-valued function cannot be assigned to a numeric fluent."""
+    domain_str = dedent("""
+    (define (domain test)
+        (:requirements :strips :typing :fluents)
+        (:types t loc)
+        (:predicates (p ?x - t))
+        (:functions (n ?x - t) - number (loc-of ?x - t) - loc)
+        (:action a
+            :parameters (?x - t)
+            :precondition (p ?x)
+            :effect (assign (n ?x) (loc-of ?x)))
+    )
+    """)
+    with pytest.raises(
+        PDDLParsingError,
+        match="Object fluent cannot be assigned to a numeric fluent.",
+    ):
+        DomainParser()(domain_str)
+
+
+def test_durative_object_fluent_assignment() -> None:
+    """Object effects are legal inside timed durative effects."""
+    domain_str = dedent("""
+    (define (domain test)
+        (:requirements :strips :typing :object-fluents :durative-actions)
+        (:types t loc)
+        (:predicates (p ?x - t))
+        (:functions (loc-of ?x - t) - loc)
+        (:durative-action a
+            :parameters (?x - t ?l - loc)
+            :duration (= ?duration 1)
+            :condition (at start (p ?x))
+            :effect (at end (assign (loc-of ?x) ?l)))
+    )
+    """)
+    domain = DomainParser()(domain_str)
+    action = next(iter(domain.durative_actions))
+    assert "assign (loc-of ?x) ?l" in str(action.effect)
+
+
+def test_durative_numeric_assignment_with_duration() -> None:
+    """A numeric effect may assign the reserved ?duration value."""
+    domain_str = dedent("""
+    (define (domain test)
+        (:requirements :strips :typing :numeric-fluents :durative-actions)
+        (:types t)
+        (:predicates (p ?x - t))
+        (:functions (n ?x - t))
+        (:durative-action a
+            :parameters (?x - t)
+            :duration (= ?duration 1)
+            :condition (at start (p ?x))
+            :effect (at end (assign (n ?x) ?duration)))
+    )
+    """)
+    domain = DomainParser()(domain_str)
+    action = next(iter(domain.durative_actions))
+    assert isinstance(action.effect, TimedEffect)
+    assert isinstance(action.effect.effect, Assign)
+    assert isinstance(action.effect.effect.operands[1], DurationVariable)
+
+
+def test_durative_object_assignment_rejects_duration() -> None:
+    """?duration is numeric and cannot be used as an object value."""
+    domain_str = dedent("""
+    (define (domain test)
+        (:requirements :strips :typing :object-fluents :durative-actions)
+        (:types t loc)
+        (:predicates (p ?x - t))
+        (:functions (loc-of ?x - t) - loc)
+        (:durative-action a
+            :parameters (?x - t)
+            :duration (= ?duration 1)
+            :condition (at start (p ?x))
+            :effect (at end (assign (loc-of ?x) ?duration)))
+    )
+    """)
+    with pytest.raises(
+        PDDLParsingError,
+        match="Numeric expression cannot be used as an object value.",
+    ):
+        DomainParser()(domain_str)
+
+
+def test_duration_variable_rejected_in_non_durative_assignment() -> None:
+    """?duration is only legal inside durative <f-exp-da>."""
+    domain_str = dedent("""
+    (define (domain test)
+        (:requirements :strips :typing :numeric-fluents)
+        (:types t)
+        (:predicates (p ?x - t))
+        (:functions (n ?x - t))
+        (:action a
+            :parameters (?x - t)
+            :precondition (p ?x)
+            :effect (assign (n ?x) ?duration))
+    )
+    """)
+    with pytest.raises(
+        PDDLParsingError, match="'?duration' is only valid in durative actions."
+    ):
+        DomainParser()(domain_str)
+
+
+def test_object_fluent_correct_path() -> None:
+    """Test object-fluent declarations/terms/bare-name/undefined assignments/constant predicate arg."""
+    domain_str = dedent("""
+    (define (domain test)
+        (:requirements :strips :typing :object-fluents :equality)
+        (:types package location)
+        (:constants depot - location)
+        (:predicates (at ?p - package ?l - location))
+        (:functions (location-of ?p - package) - location)
+        (:action park
+            :parameters (?p - package)
+            :precondition (at ?p depot)
+            :effect (assign (location-of ?p) depot)
+        )
+        (:action clear
+            :parameters (?p - package)
+            :precondition (at ?p depot)
+            :effect (assign (location-of ?p) undefined)
+        )
+    )
+    """)
+    domain = DomainParser()(domain_str)
+    actions = {a.name: a for a in domain.actions}
+
+    park_eff = actions["park"].effect
+    assert isinstance(park_eff, ObjectAssign)
+    assert isinstance(park_eff.value, Constant)
+
+    clear_eff = actions["clear"].effect
+    assert isinstance(clear_eff, ObjectAssign)
+    assert isinstance(clear_eff.value, Undefined)
+
+    precondition = actions["park"].precondition
+    assert isinstance(precondition, Predicate)
+    assert precondition.terms[1] == Constant("depot")
+
+
+def test_object_function_requires_object_fluents() -> None:
+    """Test that declaring an object-valued function without :object-fluents raises the missing-requirement error."""
+    domain_str = dedent("""
+    (define (domain test)
+        (:requirements :strips :typing)
+        (:types t)
+        (:predicates (p ?x - t))
+        (:functions (loc ?x - t) - t)
+    )
+    """)
+    with pytest.raises(
+        PDDLMissingRequirementError,
+        match="Missing PDDL requirement, :object-fluents not found.",
+    ):
+        DomainParser()(domain_str)
+
+
+def test_object_function_requires_typing() -> None:
+    """Test that declaring an object-valued function without :typing raises the missing-requirement error."""
+    domain_str = dedent("""
+    (define (domain test)
+        (:requirements :strips :object-fluents)
+        (:predicates (p))
+        (:functions (loc) - thing)
+    )
+    """)
+    with pytest.raises(
+        PDDLMissingRequirementError,
+        match="Missing PDDL requirement, :typing not found.",
+    ):
+        DomainParser()(domain_str)
+
+
+def test_object_function_either_return_type() -> None:
+    """Test parsing and formatting an object function with an (either ...) return type."""
+    domain_str = dedent("""
+    (define (domain test)
+        (:requirements :strips :typing :object-fluents)
+        (:types a b)
+        (:predicates (p ?x - a))
+        (:functions (loc ?x - a) - (either a b))
+        (:action act
+            :parameters (?x - a)
+            :precondition (p ?x)
+            :effect (p ?x)
+        )
+    )
+    """)
+    domain = DomainParser()(domain_str)
+    assert next(iter(domain.functions.values())) == frozenset({"a", "b"})
+    assert "(either a b)" in str(domain)
+
+
+def test_object_function_either_return_type_invalid() -> None:
+    """Test that an (either ...) return type containing an unavailable type is rejected by validation."""
+    domain_str = dedent("""
+    (define (domain test)
+        (:requirements :strips :typing :object-fluents)
+        (:types a)
+        (:predicates (p ?x - a))
+        (:functions (loc ?x - a) - (either a b))
+        (:action act
+            :parameters (?x - a)
+            :precondition (p ?x)
+            :effect (p ?x)
+        )
+    )
+    """)
+    with pytest.raises(
+        PDDLValidationError, match="function return type 'b' is not in available types"
+    ):
+        DomainParser()(domain_str)
+
+
+def test_numeric_effect_requires_numeric_fluents() -> None:
+    """Test that a numeric effect requires the :numeric-fluents requirement."""
+    domain_str = dedent("""
+    (define (domain test)
+        (:requirements :strips :typing)
+        (:types t)
+        (:predicates (p))
+        (:functions (f))
+        (:action a
+            :parameters ()
+            :precondition (p)
+            :effect (increase (f) 1)
+        )
+    )
+    """)
+    with pytest.raises(
+        PDDLMissingRequirementError,
+        match="Missing PDDL requirement, :numeric-fluents not found.",
+    ):
+        DomainParser()(domain_str)
+
+
+@pytest.mark.parametrize(
+    "domain_str, match",
+    [
+        (
+            """
+            (define (domain test)
+                (:requirements :strips :typing :numeric-fluents)
+                (:types t) (:predicates (p)) (:functions (n))
+                (:action a
+                    :parameters ()
+                    :precondition (p)
+                    :effect (assign (n) undefined)
+                )
+            )
+            """,
+            "'undefined' is only valid for object fluents.",
+        ),
+        (
+            """
+            (define (domain test)
+                (:requirements :strips :typing :numeric-fluents)
+                (:types t) (:predicates (p)) (:functions (n ?x - t))
+                (:action a
+                    :parameters (?x - t)
+                    :precondition (p)
+                    :effect (assign (n ?x) ?x)
+                )
+            )
+            """,
+            "Numeric assignment cannot use a variable as a value.",
+        ),
+        (
+            """
+            (define (domain test)
+                (:requirements :strips :typing)
+                (:types t) (:predicates (p)) (:functions (f) (g))
+                (:action a
+                    :parameters ()
+                    :precondition (p)
+                    :effect (assign (f) (g))
+                )
+            )
+            """,
+            "Missing PDDL requirement, :numeric-fluents not found.",
+        ),
+        (
+            """
+            (define (domain test)
+                (:requirements :strips :typing :numeric-fluents)
+                (:types t) (:constants c - t) (:predicates (p)) (:functions (f))
+                (:action a
+                    :parameters ()
+                    :precondition (p)
+                    :effect (assign (f) c)
+                )
+            )
+            """,
+            "Constant 'c' cannot be used in a numeric expression.",
+        ),
+    ],
+)
+def test_numeric_assignment_error_paths(domain_str: str, match: str) -> None:
+    """Test invalid numeric assign vals: undefined/variable/function expr w/o :numeric-fluents and object constant."""
+    with pytest.raises(PDDLParsingError, match=match):
+        DomainParser()(dedent(domain_str))
+
+
+def test_numeric_assign_resolves_bare_zero_arity_function() -> None:
+    """Test that a bare zero-arity numeric function on the RHS of an assignment resolves to a numeric function."""
+    domain_str = dedent("""
+    (define (domain test)
+        (:requirements :strips :typing :numeric-fluents)
+        (:types t) (:predicates (p)) (:functions (f) (g))
+        (:action a
+            :parameters ()
+            :precondition (p)
+            :effect (assign (f) g)
+        )
+    )
+    """)
+    action = next(iter(DomainParser()(domain_str).actions))
+    assert isinstance(action.effect, Assign)
+
+
+def test_numeric_function_cannot_be_predicate_term() -> None:
+    """Test that a numeric function cannot be used where an object term is expected."""
+    domain_str = dedent("""
+    (define (domain test)
+        (:requirements :strips :typing :numeric-fluents)
+        (:types t) (:predicates (p ?x - t)) (:functions (f))
+        (:action a
+            :parameters ()
+            :precondition (p (f))
+            :effect (p (f))
+        )
+    )
+    """)
+    with pytest.raises(
+        PDDLParsingError, match="Numeric function cannot be used as a term."
+    ):
+        DomainParser()(domain_str)
+
+
+def test_numeric_equality_requires_numeric_fluents() -> None:
+    """Test that numeric equality requires the :numeric-fluents requirement."""
+    domain_str = dedent("""
+    (define (domain test)
+        (:requirements :strips :typing)
+        (:types t) (:predicates (p)) (:functions (f))
+        (:action a
+            :parameters ()
+            :precondition (= (f) 1)
+            :effect (p)
+        )
+    )
+    """)
+    with pytest.raises(
+        PDDLMissingRequirementError,
+        match="Missing PDDL requirement, :numeric-fluents not found.",
+    ):
+        DomainParser()(domain_str)
+
+
+@pytest.mark.parametrize(
+    "domain_str, match",
+    [
+        (
+            """
+            (define (domain test)
+                (:requirements :strips :typing :numeric-fluents)
+                (:types t) (:constants c - t) (:predicates (p)) (:functions (n))
+                (:action a
+                    :parameters ()
+                    :precondition (= c 1)
+                    :effect (p)
+                )
+            )
+            """,
+            "Constant 'c' cannot be used in a numeric expression.",
+        ),
+        (
+            """
+            (define (domain test)
+                (:requirements :strips :typing :numeric-fluents)
+                (:types t) (:predicates (p)) (:functions (f))
+                (:action a
+                    :parameters (?x - t)
+                    :precondition (= ?x 1)
+                    :effect (p)
+                )
+            )
+            """,
+            "Variable is not allowed in numeric equality.",
+        ),
+        (
+            """
+            (define (domain test)
+                (:requirements :strips :typing :numeric-fluents :object-fluents)
+                (:types t) (:predicates (p))
+                (:functions (f) - number (loc) - t)
+                (:action a
+                    :parameters ()
+                    :precondition (= (loc) 1)
+                    :effect (p)
+                )
+            )
+            """,
+            "Cannot mix object and numeric equality.",
+        ),
+    ],
+)
+def test_numeric_equality_error_paths(domain_str: str, match: str) -> None:
+    """Test invalid numeric equality operands: an object constant, a variable, and a mix of object and numeric terms."""
+    with pytest.raises(PDDLParsingError, match=match):
+        DomainParser()(dedent(domain_str))
+
+
+def test_equality_name_resolves_zero_arity_object_function() -> None:
+    """Test that a bare zero-arity object fluent used in equality resolves to an ObjectFunction."""
+    domain_str = dedent("""
+    (define (domain test)
+        (:requirements :strips :typing :object-fluents :equality)
+        (:types t) (:constants c - t) (:predicates (p)) (:functions (loc) - t)
+        (:action a
+            :parameters ()
+            :precondition (= loc c)
+            :effect (p)
+        )
+    )
+    """)
+    action = next(iter(DomainParser()(domain_str).actions))
+    assert isinstance(action.precondition, EqualTo)
+
+
+def test_equality_name_rejects_function_with_arity() -> None:
+    """Test that a bare function name with nonzero arity cannot be used as an equality operand."""
+    domain_str = dedent("""
+    (define (domain test)
+        (:requirements :strips :typing :numeric-fluents)
+        (:types t) (:predicates (p)) (:functions (f ?x - t) (n))
+        (:action a
+            :parameters (?x - t)
+            :precondition (= f 1)
+            :effect (p)
+        )
+    )
+    """)
+    with pytest.raises(PDDLParsingError, match="Function 'f' requires 1 arguments."):
+        DomainParser()(domain_str)
+
+
+def test_equality_name_rejects_unknown_name() -> None:
+    """Test that an equality operand that is neither a constant nor a function is rejected."""
+    domain_str = dedent("""
+    (define (domain test)
+        (:requirements :strips :typing :object-fluents :equality)
+        (:types t) (:constants c - t) (:predicates (p)) (:functions (loc) - t)
+        (:action a
+            :parameters ()
+            :precondition (= zzz c)
+            :effect (p)
+        )
+    )
+    """)
+    with pytest.raises(
+        PDDLParsingError, match="Name 'zzz' is neither a constant nor a function."
+    ):
+        DomainParser()(domain_str)
+
+
+def test_numeric_name_rejects_object_fluent() -> None:
+    """Test that a bare object fluent cannot be used as the value of a numeric assignment."""
+    domain_str = dedent("""
+    (define (domain test)
+        (:requirements :strips :typing :numeric-fluents :object-fluents)
+        (:types t) (:predicates (p))
+        (:functions (f) - number (loc) - t)
+        (:action a
+            :parameters ()
+            :precondition (p)
+            :effect (assign (f) loc)
+        )
+    )
+    """)
+    with pytest.raises(
+        PDDLParsingError,
+        match="Object fluent 'loc' cannot be used in a numeric expression.",
+    ):
+        DomainParser()(domain_str)
+
+
+def test_numeric_name_rejects_for_unknown_name() -> None:
+    """Test that an undeclared bare name falls back to a zero-arity numeric function."""
+    domain_str = dedent("""
+    (define (domain test)
+        (:requirements :strips :typing :numeric-fluents)
+        (:types t) (:predicates (p)) (:functions (f))
+        (:action a
+            :parameters ()
+            :precondition (p)
+            :effect (assign (f) zzz)
+        )
+    )
+    """)
+    with pytest.raises(
+        PDDLParsingError, match="Name 'zzz' is neither a constant nor a function."
+    ):
+        DomainParser()(domain_str)
+
+
+def test_f_head_base_zero_arity_function() -> None:
+    """Test that a bare zero-arity numeric function is accepted as an f-head."""
+    domain_str = dedent("""
+    (define (domain test)
+        (:requirements :strips :typing :numeric-fluents)
+        (:types t) (:predicates (p)) (:functions (f))
+        (:action a
+            :parameters ()
+            :precondition (p)
+            :effect (increase f 1)
+        )
+    )
+    """)
+    DomainParser()(domain_str)
+
+
+def test_f_head_rejects_object_fluent() -> None:
+    """Test that an object fluent cannot be used as an f-head in a numeric expression."""
+    domain_str = dedent("""
+    (define (domain test)
+        (:requirements :strips :typing :numeric-fluents :object-fluents)
+        (:types t) (:predicates (p))
+        (:functions (loc) - t (f) - number)
+        (:action a
+            :parameters ()
+            :precondition (p)
+            :effect (increase (loc) 1)
+        )
+    )
+    """)
+    with pytest.raises(
+        PDDLParsingError,
+        match="Object fluent 'loc' only supports the 'assign' operator.",
+    ):
+        DomainParser()(domain_str)
+
+
+def test_f_head_rejects_wrong_arity() -> None:
+    """Test that an f-head application with the wrong number of terms is rejected."""
+    domain_str = dedent("""
+    (define (domain test)
+        (:requirements :strips :typing :numeric-fluents)
+        (:types t) (:predicates (p)) (:functions (f ?x - t))
+        (:action a
+            :parameters ()
+            :precondition (p)
+            :effect (increase (f) 1)
+        )
+    )
+    """)
+    with pytest.raises(
+        PDDLParsingError, match="Function 'f' expects 1 arguments, got 0."
+    ):
+        DomainParser()(domain_str)
+
+
+def test_function_term_rejects_wrong_arity() -> None:
+    """Test that an object function term with the wrong number of terms is rejected."""
+    domain_str = dedent("""
+    (define (domain test)
+        (:requirements :strips :typing :numeric-fluents)
+        (:types t) (:predicates (p ?x - t)) (:functions (f ?x - t))
+        (:action a
+            :parameters (?x - t)
+            :precondition (p (f))
+            :effect (p ?x)
+        )
+    )
+    """)
+    with pytest.raises(
+        PDDLParsingError, match="Function 'f' expects 1 arguments, got 0."
+    ):
+        DomainParser()(domain_str)
+
+
+def test_function_term_rejects_undeclared_function() -> None:
+    """Test that an undeclared function term is rejected when the domain already declares functions."""
+    domain_str = dedent("""
+    (define (domain test)
+        (:requirements :strips :typing :numeric-fluents)
+        (:types t) (:predicates (p ?x - t)) (:functions (f ?x - t))
+        (:action a
+            :parameters (?x - t)
+            :precondition (p (nope ?x))
+            :effect (p ?x)
+        )
+    )
+    """)
+    with pytest.raises(PDDLParsingError, match="Function 'nope' is not declared."):
+        DomainParser()(domain_str)
+
+
+def test_durative_numeric_expression_requires_numeric_fluents() -> None:
+    """Test that a numeric expression inside a durative action requires :numeric-fluents."""
+    domain_str = dedent("""
+    (define (domain test)
+        (:requirements :strips :typing :durative-actions)
+        (:types t) (:predicates (p ?x - t))
+        (:functions (f ?x - t) (g ?x - t))
+        (:durative-action a
+            :parameters (?x - t)
+            :duration (= ?duration 1)
+            :condition (at start (p ?x))
+            :effect (at end (and (p ?x) (increase (f ?x) (g ?x))))
+        )
+    )
+    """)
+    with pytest.raises(
+        PDDLMissingRequirementError,
+        match="Missing PDDL requirement, :numeric-fluents not found.",
+    ):
+        DomainParser()(domain_str)
+
+
+def test_duration_variable_rejected_in_nested_equality() -> None:
+    """Test that ?duration nested in equality arithmetic is rejected."""
+    domain_str = dedent("""
+    (define (domain test-domain)
+        (:requirements :numeric-fluents)
+        (:predicates (p))
+        (:action a
+            :parameters ()
+            :precondition (= (+ ?duration 1) 2)
+            :effect (p))
+    )
+    """)
+    with pytest.raises(
+        PDDLParsingError, match="'?duration' is only valid in durative actions."
+    ):
+        DomainParser()(domain_str)
+
+
+def test_resolver_assignment_guards() -> None:
+    """Test resolver assignment guards directly."""
+    transformer = DomainTransformer()
+    transformer.set_functions({"loc": ObjectFunction("loc", type_tags={"t"})})
+    with pytest.raises(PDDLMissingRequirementError):
+        transformer._resolver.resolve_assignment(
+            "assign", ObjectFunction("loc"), Constant("c")
+        )
+    transformer.set_requirements({Requirements.NUMERIC_FLUENTS})
+    with pytest.raises(PDDLParsingError, match="Unrecognized assign operator"):
+        transformer._resolver.resolve_assignment(
+            "mul", NumericFunction("f"), NumericValue(1)
+        )

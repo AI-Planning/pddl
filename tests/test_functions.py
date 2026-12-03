@@ -21,9 +21,12 @@ from pddl.logic.functions import (
     Minus,
     NumericFunction,
     NumericValue,
+    ObjectAssign,
+    ObjectFunction,
     Plus,
     Times,
     UnaryMinus,
+    Undefined,
 )
 from pddl.logic.helpers import constants, variables
 from pddl.logic.predicates import Predicate
@@ -281,3 +284,128 @@ class TestLogicOperatorSimplification:
         r = Predicate("f")
         expr = And(self.p, And(self.q, r))
         assert tuple(expr.operands) == (self.p, self.q, r)
+
+
+class TestUndefined:
+    """Test the Undefined value used by object fluents."""
+
+    def test_undefined_basics(self):
+        """Test Undefined construction, string/repr forms, equality, and no-op instantiation."""
+        u = Undefined()
+        assert str(u) == "undefined"
+        assert repr(u) == "Undefined()"
+        assert u == Undefined()
+        assert u != object()
+        assert u.instantiate({}) is u
+
+    def test_undefined_ordering(self):
+        """Test that Undefined is not less than itself and raises TypeError against other types."""
+        assert not (Undefined() < Undefined())
+        with pytest.raises(TypeError):
+            _ = Undefined() < 1
+
+
+class TestObjectFunction:
+    """Cover the object-valued function term."""
+
+    def test_call_str_repr(self):
+        """Test object-function argument replacement and its string and unambiguous representations."""
+        x = variables("x", types=["t"])[0]
+        f = ObjectFunction("loc", x, type_tags={"location"})
+        assert str(f) == "(loc ?x)"
+        assert repr(f) == "ObjectFunction(loc, Variable(x), type_tags=['location'])"
+        assert f(constants("a")[0]) == ObjectFunction(
+            "loc", constants("a")[0], type_tags={"location"}
+        )
+        with pytest.raises(AssertionError):
+            f()
+
+    def test_zero_arity_str(self):
+        """Test that a zero-arity object function prints as '(name)'."""
+        assert str(ObjectFunction("loc")) == "(loc)"
+
+    def test_ordering(self):
+        """Test ordering between object functions and TypeError against non-functions."""
+        assert ObjectFunction("a") < ObjectFunction("b")
+        with pytest.raises(TypeError):
+            _ = ObjectFunction("a") < 1
+
+    def test_instantiate_nested(self):
+        """Test that instantiating an object function substitutes variables in nested object-function arguments."""
+        x = variables("x")[0]
+        f = ObjectFunction("loc", ObjectFunction("nested", x))
+        assert f.instantiate({x: constants("a")[0]}) == ObjectFunction(
+            "loc", ObjectFunction("nested", constants("a")[0])
+        )
+
+
+class TestObjectAssign:
+    """Cover the object-fluent assignment effect."""
+
+    def test_instantiate_undefined(self):
+        """Test that instantiating an object assignment preserves Undefined and substitutes the target's variables."""
+        x = variables("x", types=["t"])[0]
+        f = ObjectFunction("loc", x, type_tags={"location"})
+        result = ObjectAssign(f, Undefined()).instantiate({x: constants("a")[0]})
+        assert isinstance(result.value, Undefined)
+        assert result.function == ObjectFunction(
+            "loc", constants("a")[0], type_tags={"location"}
+        )
+
+    def test_instantiate_term(self):
+        """Test that instantiating an object assignment substitutes a variable value with the mapped term."""
+        x = variables("x")[0]
+        f = ObjectFunction("loc", x)
+        result = ObjectAssign(f, x).instantiate({x: constants("a")[0]})
+        assert result.value == constants("a")[0]
+
+    def test_repr_and_ordering(self):
+        """Test ObjectAssign's unambiguous representation, ordering, and TypeError against other types."""
+        x = variables("x")[0]
+        a = ObjectAssign(ObjectFunction("a", x), constants("c")[0])
+        b = ObjectAssign(ObjectFunction("b", x), constants("d")[0])
+        assert repr(a) == "ObjectAssign(ObjectFunction(a, Variable(x)), Constant(c))"
+        assert a < b
+        with pytest.raises(TypeError):
+            _ = a < 1
+
+
+def test_numeric_function_instantiate_recurses_into_object_arguments():
+    """Test that NumericFunction.instantiate substitutes variables nested inside object-function arguments."""
+    x = variables("x")[0]
+    f = NumericFunction("n", ObjectFunction("loc", x))
+    assert f.instantiate({x: constants("a")[0]}) == NumericFunction(
+        "n", ObjectFunction("loc", constants("a")[0])
+    )
+
+
+def test_object_function_str_and_instantiate() -> None:
+    """Test object function printing and recursive instantiation."""
+    x = variables("x")[0]
+    a = constants("a")[0]
+    fn = ObjectFunction("location-of", x, type_tags={"location"})
+    assert str(fn) == "(location-of ?x)"
+    assert fn.instantiate({x: a}) == ObjectFunction(
+        "location-of", a, type_tags={"location"}
+    )
+
+
+def test_object_assign_str() -> None:
+    """Test object assignment printing."""
+    p = constants("p")[0]
+    fn = ObjectFunction("location-of", p, type_tags={"location"})
+    assert str(ObjectAssign(fn, Undefined())) == ("(assign (location-of p) undefined)")
+
+
+def test_numeric_function_instantiate_nested_object_function() -> None:
+    """Instantiation must recurse into object-function arguments."""
+    x = variables("x")[0]
+    a = constants("a")[0]
+    fn = NumericFunction(
+        "distance",
+        ObjectFunction("loc-of", x, type_tags={"location"}),
+    )
+    assert fn.instantiate({x: a}) == NumericFunction(
+        "distance",
+        ObjectFunction("loc-of", a, type_tags={"location"}),
+    )

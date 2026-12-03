@@ -12,6 +12,13 @@
 
 """Custom Exception classes."""
 
+_REQUIREMENT_ALTERNATIVES = {
+    ":numeric-fluents": (":fluents",),
+    ":object-fluents": (":fluents",),
+    ":universal-precondition": (":quantified-precondition",),
+    ":existential-precondition": (":quantified-precondition",),
+}
+
 
 class PDDLError(Exception):
     """Base class for PDDL error."""
@@ -41,4 +48,13 @@ class PDDLMissingRequirementError(PDDLParsingError):
 
     def __str__(self):
         """Get the string representation."""
-        return f"{self.message}, {self.requirement} not found."
+        requirement = str(self.requirement)
+        message = f"{self.message}, {self.requirement} not found."
+
+        # Suggest alt :requirements (e.g., :fluents for :object/numeric-fluents)
+        alternatives = _REQUIREMENT_ALTERNATIVES.get(requirement, ())
+        if alternatives:
+            choices = ", ".join((requirement, *alternatives))
+            message += f" Add one of: [{choices}]."
+
+        return message

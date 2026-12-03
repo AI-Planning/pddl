@@ -12,11 +12,11 @@
 
 """Implementation of the PDDL problem parser."""
 
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
 from lark import ParseError, Transformer
 
-from pddl.core import Problem
+from pddl.core import Domain, Problem
 from pddl.custom_types import name
 from pddl.exceptions import PDDLParsingError
 from pddl.helpers.base import assert_
@@ -27,11 +27,11 @@ from pddl.logic.functions import (
     Minus,
     NumericFunction,
     NumericValue,
+    ObjectFunction,
     Plus,
     Times,
     UnaryMinus,
 )
-from pddl.logic.functions import EqualTo as FunctionEqualTo
 from pddl.logic.predicates import EqualTo, Predicate
 from pddl.logic.temporal import TimedInitialLiteral
 from pddl.logic.terms import Constant
@@ -44,11 +44,24 @@ from pddl.requirements import Requirements
 class ProblemTransformer(Transformer[Any, Problem]):
     """Problem Transformer."""
 
-    def __init__(self) -> None:
+    def __init__(self, domain: Optional[Domain] = None) -> None:
         """Initialize the problem transformer."""
         super().__init__()
 
-        self._domain_transformer = DomainTransformer()
+        # A supplied Domain provides symbol-resolution context for overloaded
+        # numeric/object constructs. The domain is not attached to the resulting
+        # Problem; call Problem.check(domain) for validation.
+        self._domain_transformer = DomainTransformer(
+            enforce_requirements=domain is not None
+        )
+        self._domain_constants: Dict[str, Constant] = {}
+        if domain is not None:
+            self._domain_constants = {c.name: c for c in domain.constants}
+            self._domain_transformer.set_functions(
+                {f.name: f for f in domain.functions}
+            )
+            self._domain_transformer.set_constants(self._domain_constants)
+            self._domain_transformer.set_requirements(domain.requirements)
         self._objects_by_name: Dict[str, Constant] = {}
 
     def start(self, args):
@@ -70,6 +83,9 @@ class ProblemTransformer(Transformer[Any, Problem]):
 
     def problem_domain(self, args):
         """Process the 'problem_domain' rule."""
+        # Parser and transformer may be reused for several problems
+        self._domain_transformer.set_constants(self._domain_constants)
+        self._objects_by_name = {}
         return "domain_name", args[2]
 
     def requirements(self, args):
@@ -77,11 +93,17 @@ class ProblemTransformer(Transformer[Any, Problem]):
         return "requirements", {Requirements(r[1:]) for r in args[2:-1]}
 
     def objects(self, args):
-        """Process the 'problem_domain' rule."""
+        """Process the 'objects' rule."""
         object_names = args[2]
         self._objects_by_name = {
             name: Constant(name, type_tag=type_) for name, type_ in object_names.items()
         }
+
+        # Problem objects are terms. Expose the domain constants and
+        # the current problem objects to the resolver
+        self._domain_transformer.set_constants(
+            {**self._domain_constants, **self._objects_by_name}
+        )
         return "objects", list(self._objects_by_name.values())
 
     def typed_list_name(self, args):
@@ -114,16 +136,9 @@ class ProblemTransformer(Transformer[Any, Problem]):
         if len(args) == 1:
             return args[0]
         if args[1] == Symbols.EQUAL.value:
-            if isinstance(args[2], list) and len(args[2]) == 1:
-                return FunctionEqualTo(*args[2], NumericValue(args[3]))
-            elif not isinstance(args[2], list):
-                return FunctionEqualTo(args[2], NumericValue(args[3]))
-            else:
-                funcs = [FunctionEqualTo(x, NumericValue(args[3])) for x in args[2]]
-                return funcs
+            return self._domain_transformer._resolver.resolve_init(args[2], args[3])
         # '(at <time> <interval>)' is a timed initial literal.
         number = args[2]
-        # Keep integer times as int and decimal times as float.
         time = float(number) if "." in number else int(number)
         return TimedInitialLiteral(time, args[3])
 
@@ -137,12 +152,30 @@ class ProblemTransformer(Transformer[Any, Problem]):
             raise ParseError
 
     def basic_function_term(self, args):
-        """Process the 'basic_function_term' rule."""
+        """Process a function term on the left of an :init equality."""
         if len(args) == 1:
-            return NumericFunction(args[0])
-        function_name = args[1]
-        objects = [Constant(x) for x in args[2:-1]]
-        return NumericFunction(function_name, *objects)
+            function_name = args[0]
+            terms = ()
+        else:
+            function_name = args[1]
+            terms = tuple(
+                self._domain_transformer._constants_by_name.get(
+                    name(x), Constant(name(x))
+                )
+                for x in args[2:-1]
+            )
+
+        declaration = self._domain_transformer._functions_by_name.get(
+            name(function_name)
+        )
+        # NOTE: this rule is also used for metric expressions, where special
+        # symbols such as total-time are not declared in :functions. Leave
+        # undeclared names permissive here; resolve_init does the strict check.
+        if isinstance(declaration, ObjectFunction):
+            return ObjectFunction(
+                function_name, *terms, type_tags=declaration.type_tags
+            )
+        return NumericFunction(function_name, *terms)
 
     def goal(self, args):
         """Process the 'goal' rule."""
@@ -183,6 +216,14 @@ class ProblemTransformer(Transformer[Any, Problem]):
         """Process the 'f_head' rule."""
         return self._domain_transformer.f_head(args)
 
+    def function_application(self, args):
+        """Process a function application via the shared resolver."""
+        return self._domain_transformer.function_application(args)
+
+    def value(self, args):
+        """Process a generic value used by equality operands."""
+        return self._domain_transformer.value(args)
+
     def metric_spec(self, args):
         """Process the 'metric_spec' rule."""
         if args[2] == Symbols.MINIMIZE.value:
@@ -195,9 +236,20 @@ class ProblemTransformer(Transformer[Any, Problem]):
     def metric_f_exp(self, args):
         """Process the 'metric_f_exp' rule."""
         if len(args) == 1:
-            if not isinstance(args[0], NumericFunction):
-                return NumericValue(args[0])
-            return args[0]
+            value = args[0]
+            # Object-valued functions cannot be in metric expressions
+            if isinstance(value, ObjectFunction):
+                raise PDDLParsingError(
+                    "Object fluent cannot be used in a metric expression."
+                )
+            if isinstance(value, NumericFunction):
+                return value
+            # NUMBER arrives as a Lark token. Reuse num_literal so
+            # NumericValue stores an int/float rather than a token
+            if isinstance(value, str):
+                value = self._domain_transformer.num_literal([value])
+            return NumericValue(value)
+
         op = None
         if args[1] == Symbols.MINUS.value:
             n = len(args[2:-1])
@@ -218,6 +270,10 @@ class ProblemTransformer(Transformer[Any, Problem]):
         """Parse an atomic formula term."""
         return self._domain_transformer.atomic_formula_term(args)
 
+    def equality(self, args):
+        """Process an equality comparison."""
+        return self._domain_transformer.equality(args)
+
     def constant(self, args):
         """Process the 'constant' rule."""
         assert_(len(args) == 1, "Unexpected parsing error.")
@@ -229,3 +285,15 @@ class ProblemParser(BaseParser[Problem]):
 
     start_symbol = "problem"
     transformer_cls = ProblemTransformer
+
+    def __init__(self, domain: Optional[Domain] = None, *args, **kwargs) -> None:
+        """Must be set before BaseParser.__init__ calls _make_transformer()."""
+        if domain is not None and not isinstance(domain, Domain):
+            raise TypeError("domain must be a Domain instance or None")
+
+        self._domain = domain
+        super().__init__(*args, **kwargs)
+
+    def _make_transformer(self) -> ProblemTransformer:
+        """Pass the optional domain into the transformer as Gamma."""
+        return self.transformer_cls(domain=self._domain)

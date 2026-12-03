@@ -15,7 +15,7 @@ atomic_formula_skeleton:   LPAR NAME typed_list_variable RPAR
 f_typed_list_atomic_function_skeleton: atomic_function_skeleton+
                                      | (atomic_function_skeleton+ TYPE_SEP f_type_def)+ atomic_function_skeleton*
 
-?f_type_def: TYPE_NUMBER
+?f_type_def: TYPE_NUMBER | type_def
 
 atomic_function_skeleton:  LPAR NAME typed_list_variable RPAR
 
@@ -55,13 +55,13 @@ da_cond_effect:    LPAR AND da_p_effect* RPAR
               |    da_p_effect
 da_p_effect:       LPAR NOT atomic_formula_term RPAR
            |       atomic_formula_term
-           |       da_num_effect
-da_num_effect:     LPAR assign_op f_head f_exp_da RPAR
+           |       da_assignment
 
 // preconditions
 emptyor_pregd:     LPAR RPAR
              |     gd
 gd:                atomic_formula_term
+  |                equality
   |                LPAR OR gd* RPAR
   |                LPAR NOT gd RPAR
   |                LPAR AND gd* RPAR
@@ -82,23 +82,50 @@ c_effect:          LPAR FORALL LPAR typed_list_variable RPAR effect RPAR
         |          p_effect
 p_effect:          LPAR NOT atomic_formula_term RPAR
         |          atomic_formula_term
-        |          num_effect
+        |          assignment
 cond_effect:       LPAR AND p_effect* RPAR
            |       p_effect
-num_effect:        LPAR assign_op f_head f_exp RPAR
+assignment:             LPAR assign_op assignment_target assignment_value RPAR
+assignment_target:      NAME | function_application
+assignment_value:       value | UNDEFINED
+
+// Same body as assignment; the distinct rule name lets the transformer
+// allow ?duration only in durative effects
+da_assignment:          LPAR assign_op assignment_target assignment_value RPAR
+
+// Surface value covering both <term> and <f-exp> without duplicating
+// function applications. The resolver classifies it by context.
+value:          NAME
+     |          VARIABLE
+     |          DURATION_VAR
+     |          NUMBER
+     |          function_application
+     |          LPAR binary_op value value RPAR
+     |          LPAR multi_op value value+ RPAR
+     |          LPAR MINUS value RPAR
+     |          LPAR MINUS value value RPAR
 
 atomic_formula_term:   LPAR predicate term* RPAR
-                   |   LPAR EQUAL_OP term term RPAR
+
+equality:              LPAR EQUAL_OP value value RPAR
+
 ?term:  constant
      |  variable
+     |  function_application
+
+// <function-term> and <f-head> share the surface form (<name> <term>*).
+// `function_application` parses that shared form once; the resolver decides
+// whether it is an object <function-term> or a numeric <f-head>.
+function_application: LPAR NAME term* RPAR
+
 ?predicate: NAME
 constant: NAME
 
 ?binary_comp: GREATER_OP
             | LESSER_OP
-            | EQUAL_OP
             | GREATER_EQUAL_OP
             | LESSER_EQUAL_OP
+            // EQUAL_OP (=) is now handled exclusively by equality
 
 ?binary_op: multi_op
           | DIVIDE      // MINUS excluded: it is overloaded unary/binary, see f_exp
@@ -114,17 +141,9 @@ f_exp:      num_literal
       |     LPAR MINUS f_exp RPAR
       |     LPAR MINUS f_exp f_exp RPAR
       |     f_head
-f_exp_da:   num_literal
-        |   LPAR binary_op f_exp_da f_exp_da RPAR
-        |   LPAR multi_op f_exp_da f_exp_da+ RPAR
-        |   LPAR MINUS f_exp_da RPAR
-        |   LPAR MINUS f_exp_da f_exp_da RPAR
-        |   f_head
-        |   f_duration
-f_duration: DURATION_VAR
 
 f_head:     NAME
-      |     LPAR NAME term* RPAR
+      |     function_application
 
 ?assign_op: ASSIGN
           | SCALE_UP
@@ -155,6 +174,7 @@ objects:   LPAR OBJECTS typed_list_name RPAR
 init:                  LPAR INIT init_el* RPAR
 init_el:               literal_name
        |               LPAR EQUAL_OP basic_function_term num_literal RPAR
+       |               LPAR EQUAL_OP basic_function_term NAME RPAR
        |               LPAR TIMED_AT NUMBER literal_name RPAR
 
 literal_name:          atomic_formula_name
@@ -211,6 +231,7 @@ NAME: /[a-zA-Z][a-zA-Z0-9-_]*/
             | DERIVED_PREDICATES
             | CONDITIONAL_EFFECTS
             | NUMERIC_FLUENTS
+            | OBJECT_FLUENTS
             | FLUENTS
             | ACTION_COSTS
             | DURATIVE_ACTIONS
@@ -285,14 +306,23 @@ EXISTENTIAL_PRECONDITIONS: ":existential-preconditions"
 UNIVERSAL_PRECONDITIONS: ":universal-preconditions"
 QUANTIFIED_PRECONDITIONS: ":quantified-preconditions"
 NUMERIC_FLUENTS: ":numeric-fluents"
+OBJECT_FLUENTS: ":object-fluents"
 FLUENTS: ":fluents"
 ACTION_COSTS: ":action-costs"
 DURATIVE_ACTIONS: ":durative-actions"
 DURATION_INEQUALITIES: ":duration-inequalities"
 TIMED_INITIAL_LITERALS: ":timed-initial-literals"
 
+// Higher priority than NAME: `undefined` is a keyword in assignment values
+UNDEFINED.2: "undefined"
+
 // others
 LPAR : "("
 RPAR : ")"
 TYPE_SEP: "-"
 TYPE_NUMBER: "number"
+
+// Object-effect variables exclude the reserved ?duration token so that
+// ?duration is only accepted where <f-exp-da> explicitly allows it
+// Exclude only the exact ?duration token; ?duration-limit etc. are ordinary variables
+VARIABLE: /\?(?!duration(?![a-zA-Z0-9-_]))[a-zA-Z][a-zA-Z0-9-_]*/

@@ -183,12 +183,14 @@ requirements:
 - [x] `:universal-preconditions`
 - [x] `:quantified-preconditions`
 - [x] `:conditional-effects`
-- [ ] `:fluents`
+- [x] `:fluents`
 - [x] `:numeric-fluents`
+- [x] `:object-fluents`
 - [x] `:non-deterministic` (see [6th IPC: Uncertainty Part](http://citeseerx.ist.psu.edu/viewdoc/download?doi=10.1.1.163.7140&rep=rep1&type=pdf))
 - [x] `:adl`
 - [x] `:durative-actions`
 - [x] `:duration-inequalities`
+- [ ] `:continuous-effects`
 - [x] `:derived-predicates`
 - [x] `:timed-initial-literals`
 - [ ] `:preferences`

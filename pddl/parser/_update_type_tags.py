@@ -22,6 +22,7 @@ from pddl.logic.functions import (
     BinaryFunction,
     NumericFunction,
     NumericValue,
+    ObjectFunction,
     UnaryMinus,
 )
 from pddl.logic.predicates import EqualTo as EqualToPredicate
@@ -81,8 +82,8 @@ def _update_type_tags_equal_to_predicate(
     formula: EqualToPredicate,
     var_to_types: Mapping[str, Optional[FrozenSet[namelike]]],
 ):
-    left_operand = _replace_term_with_type_tags_if_var(formula.left, var_to_types)
-    right_operand = _replace_term_with_type_tags_if_var(formula.right, var_to_types)
+    left_operand = _update_term_type_tags(formula.left, var_to_types)
+    right_operand = _update_term_type_tags(formula.right, var_to_types)
     return EqualToPredicate(left_operand, right_operand)
 
 
@@ -92,7 +93,7 @@ def _update_type_tags_predicate(
 ):
     new_terms = []
     for term in formula.terms:
-        new_terms.append(_replace_term_with_type_tags_if_var(term, var_to_types))
+        new_terms.append(_update_term_type_tags(term, var_to_types))
     return Predicate(formula.name, *new_terms)
 
 
@@ -102,7 +103,7 @@ def _update_type_tags_numeric_function(
 ):
     new_terms = []
     for term in formula.terms:
-        new_terms.append(_replace_term_with_type_tags_if_var(term, var_to_types))
+        new_terms.append(_update_term_type_tags(term, var_to_types))
     return NumericFunction(formula.name, *new_terms)
 
 
@@ -132,9 +133,26 @@ def _update_type_tags_unary_minus(
     return formula.__class__(new_operand)
 
 
-def _replace_term_with_type_tags_if_var(
-    term: Term, var_to_types: Mapping[str, Optional[FrozenSet[namelike]]]
+def _update_type_tags_object_function(
+    formula: ObjectFunction,
+    var_to_types: Mapping[str, Optional[FrozenSet[namelike]]],
+):
+    new_terms = tuple(
+        _update_term_type_tags(term, var_to_types) for term in formula.terms
+    )
+    return ObjectFunction(
+        formula.name,
+        *new_terms,
+        type_tags=formula.type_tags,
+    )
+
+
+def _update_term_type_tags(
+    term: Term,
+    var_to_types: Mapping[str, Optional[FrozenSet[namelike]]],
 ) -> Term:
     if isinstance(term, Variable) and term.name in var_to_types:
         return term.with_type_tags(var_to_types[term.name])
+    if isinstance(term, ObjectFunction):
+        return _update_type_tags_object_function(term, var_to_types)
     return term

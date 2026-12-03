@@ -19,7 +19,7 @@ from pddl.custom_types import name, namelike, parse_name
 from pddl.helpers.base import assert_, check
 from pddl.helpers.cache_hash import cache_hash
 from pddl.logic.base import Atomic, Formula
-from pddl.logic.terms import Term, Variable, _print_tag_set
+from pddl.logic.terms import Term, Variable, _print_tag_set, instantiate_term
 from pddl.parser.symbols import Symbols
 
 
@@ -70,15 +70,10 @@ class Predicate(Atomic):
 
     def instantiate(self, mapping: Mapping[Variable, Term]) -> "Predicate":
         """Instantiate the formula with a mapping from variables to terms."""
-        instantiated_terms = []
-        for term in self.terms:
-            if isinstance(term, Variable) and term in mapping:
-                # Instantiate the variable
-                instantiated_terms.append(mapping[term])
-            else:
-                # The predicate is already partially instantiated or mapping is a partial instantiation
-                instantiated_terms.append(term)
-        return Predicate(self.name, *instantiated_terms)
+        return Predicate(
+            self.name,
+            *(instantiate_term(term, mapping) for term in self.terms),
+        )
 
     def __call__(self, *terms: Term):
         """Replace terms."""
@@ -141,13 +136,10 @@ class EqualTo(Atomic):
 
     def instantiate(self, mapping: Mapping[Variable, Term]) -> "EqualTo":
         """Instantiate the formula with a mapping from variables to terms."""
-        instantiated_left = self._left
-        instantiated_right = self._right
-        if isinstance(self._left, Variable) and self._left in mapping:
-            instantiated_left = mapping[self._left]
-        if isinstance(self._right, Variable) and self._right in mapping:
-            instantiated_right = mapping[self._right]
-        return EqualTo(instantiated_left, instantiated_right)
+        return EqualTo(
+            instantiate_term(self.left, mapping),
+            instantiate_term(self.right, mapping),
+        )
 
     def __eq__(self, other) -> bool:
         """Compare with another object."""

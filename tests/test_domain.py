@@ -20,6 +20,7 @@ import pytest
 
 from pddl.action import Action
 from pddl.core import Domain
+from pddl.custom_types import name
 from pddl.durative_action import DurativeAction
 from pddl.exceptions import PDDLValidationError
 from pddl.logic import Constant, Variable
@@ -34,6 +35,7 @@ from pddl.logic.functions import (
     Minus,
     NumericFunction,
     NumericValue,
+    ObjectFunction,
     UnaryMinus,
 )
 from pddl.logic.functions import EqualTo as FunctionEqualTo
@@ -428,3 +430,47 @@ def test_domain_with_empty_durative_action_typechecks() -> None:
         durative_actions={action},
     )
     assert domain.durative_actions == {action}
+
+
+def test_object_function_requires_object_return_type() -> None:
+    """Test that a programmatic object function must return an object type."""
+    with pytest.raises(
+        PDDLValidationError, match="object function must have an object return type."
+    ):
+        Domain(
+            "test",
+            requirements={Requirements.TYPING, Requirements.OBJECT_FLUENTS},
+            types={"t": None},
+            functions={ObjectFunction("loc"): None},
+        )
+
+
+def test_numeric_function_requires_number_return_type() -> None:
+    """Test that a programmatic numeric function must return number."""
+    with pytest.raises(
+        PDDLValidationError, match="numeric function must have number return type."
+    ):
+        Domain(
+            "test",
+            requirements={
+                Requirements.TYPING,
+                Requirements.OBJECT_FLUENTS,
+                Requirements.NUMERIC_FLUENTS,
+            },
+            types={"t": None},
+            functions={NumericFunction("f"): name("t")},
+        )
+
+
+def test_object_function_key_type_tags_are_normalized() -> None:
+    """Test that object-function keys take their type tags from the return type."""
+    domain = Domain(
+        "test",
+        requirements={Requirements.TYPING, Requirements.OBJECT_FLUENTS},
+        types={"t": None},
+        functions={ObjectFunction("loc"): name("t")},
+    )
+
+    function = next(iter(domain.functions))
+    assert isinstance(function, ObjectFunction)
+    assert function.type_tags == frozenset({name("t")})

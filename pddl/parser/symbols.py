@@ -72,6 +72,7 @@ class Symbols(Enum):
     MAXIMIZE = "maximize"
     MINIMIZE = "minimize"
     TOTAL_COST = "total-cost"
+    UNDEFINED = "undefined"
 
 
 ALL_SYMBOLS: Set[str] = {v.value for v in Symbols}

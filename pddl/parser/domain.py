@@ -23,9 +23,10 @@ from typing import (
     Sequence,
     Set,
     Tuple,
+    Union,
 )
 
-from lark import ParseError, Transformer
+from lark import ParseError, Token, Transformer
 
 from pddl.action import Action
 from pddl.core import Domain
@@ -36,27 +37,21 @@ from pddl.helpers.base import assert_
 from pddl.logic.base import And, ExistsCondition, ForallCondition, Imply, Not, OneOf, Or
 from pddl.logic.effects import Forall, When
 from pddl.logic.functions import (
-    Assign,
-    Decrease,
     Divide,
-    DurationVariable,
     FunctionExpression,
     GreaterEqualThan,
     GreaterThan,
-    Increase,
     LesserEqualThan,
     LesserThan,
     Minus,
     NumericFunction,
     NumericValue,
+    ObjectFunction,
     Plus,
-    ScaleDown,
-    ScaleUp,
     Times,
     UnaryMinus,
 )
-from pddl.logic.functions import EqualTo as FunctionEqualTo
-from pddl.logic.predicates import DerivedPredicate, EqualTo, Predicate
+from pddl.logic.predicates import DerivedPredicate, Predicate
 from pddl.logic.temporal import (
     Duration,
     SimpleDurationConstraint,
@@ -67,6 +62,7 @@ from pddl.logic.temporal import (
 from pddl.logic.terms import Constant, Variable
 from pddl.parser._update_type_tags import update_type_tags
 from pddl.parser.base import BaseParser
+from pddl.parser.resolver import Resolver
 from pddl.parser.symbols import BINARY_COMP_SYMBOLS, Symbols, TemporalSymbols
 from pddl.parser.typed_list_parser import TypedListParser
 from pddl.requirements import Requirements, _extend_domain_requirements
@@ -75,17 +71,19 @@ from pddl.requirements import Requirements, _extend_domain_requirements
 class DomainTransformer(Transformer[Any, Domain]):
     """Domain Transformer."""
 
-    def __init__(self, *args, **kwargs) -> None:
+    def __init__(self, *args, enforce_requirements: bool = True, **kwargs) -> None:
         """Initialize the domain transformer."""
         super().__init__(*args, **kwargs)
 
         self._constants_by_name: Dict[str, Constant] = {}
         self._predicates_by_name: Dict[str, Predicate] = {}
-        self._functions_by_name: Dict[str, FunctionExpression] = {}
+        self._functions_by_name: Dict[str, Union[NumericFunction, ObjectFunction]] = {}
         self._current_parameters_by_name: Dict[str, Variable] = {}
         self._requirements: Set[Requirements] = set()
         self._extended_requirements: Set[Requirements] = set()
         self._types: Optional[Mapping[name, Optional[name]]] = None
+        self._enforce_requirements = enforce_requirements
+        self._resolver = Resolver(self)
 
     @property
     def types_hierarchy(self) -> Mapping[name, Optional[name]]:
@@ -127,10 +125,22 @@ class DomainTransformer(Transformer[Any, Domain]):
         """Process the 'domain_def' rule."""
         return dict(name=args[2])
 
+    def set_requirements(self, requirements: AbstractSet[Requirements]) -> None:
+        """Set the active requirements and their implied requirements."""
+        self._requirements = set(requirements)
+        self._extended_requirements = _extend_domain_requirements(self._requirements)
+
+    def set_functions(self, functions_by_name) -> None:
+        """Replace the function signature table (Gamma) for problem parsing."""
+        self._functions_by_name = functions_by_name
+
+    def set_constants(self, constants_by_name) -> None:
+        """Replace the term-resolution table (domain constants + problem objects)."""
+        self._constants_by_name = dict(constants_by_name)
+
     def requirements(self, args):
         """Process the 'requirements' rule."""
-        self._requirements = {Requirements(r[1:]) for r in args[2:-1]}
-        self._extended_requirements = _extend_domain_requirements(self._requirements)
+        self.set_requirements({Requirements(r[1:]) for r in args[2:-1]})
 
         return dict(requirements=self._requirements)
 
@@ -168,8 +178,30 @@ class DomainTransformer(Transformer[Any, Domain]):
     def functions(self, args):
         """Process the 'functions' rule."""
         function_definition = args[2]
-        # arg[2] is a dict with NumericFunction as keys and types as values, e.g., {(fuel ?l): number, (cost): number}
-        return dict(functions=function_definition)
+        functions = {}
+
+        for skeleton, return_type in function_definition.items():
+            if return_type is None or str(return_type).lower() == "number":
+                function = NumericFunction(skeleton.name, *skeleton.terms)
+            else:
+                if not self._has_requirement(Requirements.OBJECT_FLUENTS):
+                    raise PDDLMissingRequirementError(Requirements.OBJECT_FLUENTS)
+                if not self._has_requirement(Requirements.TYPING):
+                    raise PDDLMissingRequirementError(Requirements.TYPING)
+
+                type_tags = (
+                    return_type if isinstance(return_type, frozenset) else {return_type}
+                )
+                function = ObjectFunction(
+                    skeleton.name,
+                    *skeleton.terms,
+                    type_tags=type_tags,
+                )
+
+            functions[function] = return_type
+
+        self._functions_by_name = {f.name: f for f in functions}
+        return dict(functions=functions)
 
     def action_def(self, args):
         """Process the 'action_def' rule."""
@@ -355,10 +387,6 @@ class DomainTransformer(Transformer[Any, Domain]):
         """Process the 'da_p_effect' rule."""
         return self.p_effect(args)
 
-    def da_num_effect(self, args):
-        """Process the 'da_num_effect' rule."""
-        return self.num_effect(args)
-
     def action_parameters(self, args):
         """Process the 'action_parameters' rule."""
         self._current_parameters_by_name = {
@@ -392,9 +420,9 @@ class DomainTransformer(Transformer[Any, Domain]):
 
     def gd_or(self, args):
         """Process the 'gd' or rule."""
-        if not bool(
-            {Requirements.DIS_PRECONDITION, Requirements.ADL}
-            & self._extended_requirements
+        if not (
+            self._has_requirement(Requirements.DIS_PRECONDITION)
+            or self._has_requirement(Requirements.ADL)
         ):
             raise PDDLMissingRequirementError(Requirements.DIS_PRECONDITION)
         operands = args[2:-1]
@@ -402,9 +430,9 @@ class DomainTransformer(Transformer[Any, Domain]):
 
     def gd_imply(self, args):
         """Process the 'gd' imply rule."""
-        if not bool(
-            {Requirements.DIS_PRECONDITION, Requirements.ADL}
-            & self._extended_requirements
+        if not (
+            self._has_requirement(Requirements.DIS_PRECONDITION)
+            or self._has_requirement(Requirements.ADL)
         ):
             raise PDDLMissingRequirementError(Requirements.DIS_PRECONDITION)
         return Imply(args[2], args[3])
@@ -421,9 +449,13 @@ class DomainTransformer(Transformer[Any, Domain]):
                 ExistsCondition,
             ),
         }[args[1]]
-        if not bool(
-            {req, Requirements.QUANTIFIED_PRECONDITION, Requirements.ADL}
-            & self._extended_requirements
+        if not any(
+            self._has_requirement(requirement)
+            for requirement in {
+                req,
+                Requirements.QUANTIFIED_PRECONDITION,
+                Requirements.ADL,
+            }
         ):
             raise PDDLMissingRequirementError(req)
         variables = [Variable(var_name, tags) for var_name, tags in args[3]]
@@ -432,7 +464,7 @@ class DomainTransformer(Transformer[Any, Domain]):
 
     def gd_comparison(self, args):
         """Process the 'gd' comparison rule."""
-        if not bool({Requirements.NUMERIC_FLUENTS, Requirements.FLUENTS}):
+        if not self._has_requirement(Requirements.NUMERIC_FLUENTS):
             raise PDDLMissingRequirementError(Requirements.NUMERIC_FLUENTS)
         left = args[2]
         right = args[3]
@@ -444,8 +476,6 @@ class DomainTransformer(Transformer[Any, Domain]):
             return LesserEqualThan(left, right)
         elif args[1] == Symbols.LESSER.value:
             return LesserThan(left, right)
-        elif args[1] == Symbols.EQUAL.value:
-            return FunctionEqualTo(left, right)
         else:
             raise PDDLParsingError(f"Unknown comparison operator: {args[1]}")
 
@@ -496,7 +526,7 @@ class DomainTransformer(Transformer[Any, Domain]):
         if args[1] == Symbols.WHEN.value:
             return When(args[2], args[3])
         if args[1] == Symbols.ONEOF.value:
-            if not bool({Requirements.NON_DETERMINISTIC} & self._extended_requirements):
+            if not self._has_requirement(Requirements.NON_DETERMINISTIC):
                 raise PDDLMissingRequirementError(Requirements.NON_DETERMINISTIC)
             return OneOf(*args[2:-1])
         raise ValueError()
@@ -516,24 +546,54 @@ class DomainTransformer(Transformer[Any, Domain]):
         assert_(len(args) == 1)
         return args[0]
 
-    def num_effect(self, args):
-        """Process the 'num_effect' rule."""
-        if args[1] == Symbols.ASSIGN.value:
-            return Assign(args[2], args[3])
-        elif args[1] == Symbols.SCALE_UP.value:
-            return ScaleUp(args[2], args[3])
-        elif args[1] == Symbols.SCALE_DOWN.value:
-            return ScaleDown(args[2], args[3])
-        elif args[1] == Symbols.INCREASE.value:
-            return Increase(args[2], args[3])
-        elif args[1] == Symbols.DECREASE.value:
-            return Decrease(args[2], args[3])
-        else:
-            raise PDDLParsingError(f"Unrecognized assign operator: {args[1]}")
+    def value(self, args):
+        """Build a generic value used by equality and assignment.
+
+        Unlike f_exp, this rule also admits object terms. The resolver
+        decides whether the resulting value is numeric or object.
+        """
+        if len(args) == 1:
+            value = args[0]
+            if isinstance(value, Token) and value.type == "NUMBER":
+                return NumericValue(float(value) if "." in value else int(value))
+            return value
+
+        op = None
+        if args[1] == Symbols.MINUS.value:
+            op = UnaryMinus if len(args[2:-1]) == 1 else Minus
+        elif args[1] == Symbols.PLUS.value:
+            op = Plus
+        elif args[1] == Symbols.TIMES.value:
+            op = Times
+        elif args[1] == Symbols.DIVIDE.value:
+            op = Divide
+        if op is None:
+            raise PDDLParsingError(f"Unrecognized operator: {args[1]}")
+        return op(*(self._resolver.resolve_numeric_operand(x) for x in args[2:-1]))
+
+    def assignment_target(self, args):
+        """Return the bare NAME token or the resolved function application."""
+        return args[0]
+
+    # `da_assignment` is deliberately a separate grammar rule: its name is how
+    # the transformer knows ?duration is allowed in the value expressions.
+    def assignment_value(self, args):
+        """Return the already-transformed value or UNDEFINED token."""
+        return args[0]
+
+    def assignment(self, args):
+        """Resolve a non-durative assignment effect."""
+        return self._resolver.resolve_assignment(args[1], args[2], args[3])
+
+    def da_assignment(self, args):
+        """Resolve a durative assignment effect (allows ?duration)."""
+        return self._resolver.resolve_assignment(
+            args[1], args[2], args[3], durative=True
+        )
 
     def _constant_or_variable(self, t):
-        """Get the constant or variable with the given name."""
-        if isinstance(t, Constant):
+        """Get the constant, variable, or function term with the given name."""
+        if isinstance(t, (Constant, ObjectFunction)):
             return t
         # Normalize raw token/string to a 'name' so lookup is case-insensitive
         # and hashes consistently with the dictionary keys.
@@ -543,18 +603,25 @@ class DomainTransformer(Transformer[Any, Domain]):
             return Variable(str(t), {})
         return self._current_parameters_by_name[key]
 
+    def _term(self, t):
+        """Resolve a value that must be a PDDL term."""
+        if isinstance(t, (Constant, Variable, ObjectFunction)):
+            return t
+        if isinstance(t, NumericFunction):
+            raise PDDLParsingError("Numeric function cannot be used as a term.")
+        return self._constant_or_variable(t)
+
     def atomic_formula_term(self, args):
         """Process the 'atomic_formula_term' rule."""
-        if args[1] == Symbols.EQUAL.value:
-            if not bool({Requirements.EQUALITY} & self._extended_requirements):
-                raise PDDLMissingRequirementError(Requirements.EQUALITY)
-            left = self._constant_or_variable(args[2])
-            right = self._constant_or_variable(args[3])
-            return EqualTo(left, right)
-        else:
-            predicate_name = args[1]
-            terms = list(map(self._constant_or_variable, args[2:-1]))
-            return Predicate(predicate_name, *terms)
+        # Equality is no longer handled here; it lives in equality().
+        # This keeps the rule unambiguous for both LALR and the transformer.
+        predicate_name = args[1]
+        terms = [self._term(t) for t in args[2:-1]]
+        return Predicate(predicate_name, *terms)
+
+    def equality(self, args):
+        """Resolve '=' as object equality or numeric equality."""
+        return self._resolver.resolve_equality(args[2], args[3])
 
     def constant(self, args):
         """Process the 'constant' rule."""
@@ -591,8 +658,10 @@ class DomainTransformer(Transformer[Any, Domain]):
     def f_exp(self, args):
         """Process the 'f_exp' rule."""
         if len(args) == 1:
-            # A nested expression already built (e.g., NumericFunction)
-            # is returned unchanged.
+            if isinstance(args[0], ObjectFunction):
+                raise PDDLParsingError(
+                    "Object fluent cannot be used in a numeric expression."
+                )
             if isinstance(args[0], FunctionExpression):
                 return args[0]
             return NumericValue(args[0])
@@ -612,23 +681,26 @@ class DomainTransformer(Transformer[Any, Domain]):
             else PDDLParsingError("Operator not recognized")
         )
 
-    def f_exp_da(self, args):
-        """Process the 'f_exp_da' rule."""
-        # Durative-action numeric expression reuse f_exp + '?duration' token.
-        return self.f_exp(args)
-
     def f_head(self, args):
-        """Process the 'f_head' rule."""
-        if len(args) == 1:
-            return NumericFunction(args[0])
-        function_name = args[1]
-        variables = list(map(self._constant_or_variable, args[2:-1]))
-        return NumericFunction(function_name, *variables)
+        """Process a numeric f-head (bare name or function application)."""
+        value = args[0]
+        if isinstance(value, ObjectFunction):
+            # Standalone problem parsing has no :functions table, so an
+            # untyped function application is treated as numeric here.
+            if not self._functions_by_name and not value.type_tags:
+                return NumericFunction(value.name, *value.terms)
+            raise PDDLParsingError(
+                f"Object fluent '{value.name}' cannot be used in a numeric expression."
+            )
+        if isinstance(value, NumericFunction):
+            return value
+        return self._resolver.resolve_name(value, numeric=True)
 
-    def f_duration(self, args):
-        """Process the 'f_duration' rule."""
-        # '?duration' used inside a durative effect or numeric expression.
-        return DurationVariable()
+    def function_application(self, args):
+        """Resolve (<name> <term>*) to a numeric or object function call."""
+        function_name = args[1]
+        terms = tuple(self._term(t) for t in args[2:-1])
+        return self._resolver.resolve_function_application(function_name, terms)
 
     def typed_list_name(self, args) -> Dict[name, Optional[name]]:
         """Process the 'typed_list_name' rule."""
@@ -657,7 +729,7 @@ class DomainTransformer(Transformer[Any, Domain]):
         """Process the 'f_typed_list_atomic_function_skeleton' rule."""
         try:
             types_index = TypedListParser.parse_typed_list(args)
-            return types_index.get_typed_list_of_names()
+            return types_index.get_typed_list_of_functions()
         except ValueError as e:
             raise self._raise_typed_list_parsing_error(args, e) from e
 
@@ -685,7 +757,11 @@ class DomainTransformer(Transformer[Any, Domain]):
 
     def _has_requirement(self, requirement: Requirements) -> bool:
         """Check whether a requirement is satisfied by the current state of the domain parsing."""
-        return requirement in self._extended_requirements
+        # Requirement enforcement is disabled for standalone problem parsing, in
+        # which case every requirement is treated as satisfied
+        return (
+            not self._enforce_requirements or requirement in self._extended_requirements
+        )
 
     def _check_subtypes(
         self, type_tags_left: AbstractSet[name], type_tags_right: AbstractSet[name]

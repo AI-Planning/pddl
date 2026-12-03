@@ -14,14 +14,14 @@
 
 import functools
 from abc import abstractmethod
-from collections.abc import Mapping
-from typing import Sequence, cast
+from collections.abc import Collection, Mapping
+from typing import Optional, Sequence, Union, cast
 
 from pddl.custom_types import namelike, parse_function
 from pddl.helpers.base import assert_
 from pddl.helpers.cache_hash import cache_hash
 from pddl.logic.base import Atomic, BinaryOpMetaclass, Formula
-from pddl.logic.terms import Term, Variable
+from pddl.logic.terms import Term, Variable, instantiate_term
 from pddl.parser.symbols import Symbols, TemporalSymbols
 
 
@@ -62,15 +62,12 @@ class NumericFunction(FunctionExpression):
 
     def instantiate(self, mapping: Mapping[Variable, Term]) -> "NumericFunction":
         """Instantiate the function with a mapping from variables to terms."""
-        instantiated_terms = []
-        for term in self.terms:
-            if isinstance(term, Variable) and term in mapping:
-                # Instantiate the variable
-                instantiated_terms.append(mapping[term])
-            else:
-                # The function is already partially instantiated or mapping is a partial instantiation
-                instantiated_terms.append(term)
-        return NumericFunction(self.name, *instantiated_terms)
+        # Recurse with instantiate_term so object-function arguments such as
+        # (loc-of ?x) are substituted as well
+        return NumericFunction(
+            self.name,
+            *(instantiate_term(term, mapping) for term in self.terms),
+        )
 
     def __call__(self, *terms: Term):
         """Replace terms."""
@@ -112,6 +109,111 @@ class NumericFunction(FunctionExpression):
         if not isinstance(other, NumericFunction):
             return NotImplemented
         return (self.name, self.terms) < (other.name, other.terms)
+
+
+@functools.total_ordering
+class Undefined:
+    """A class for special undefined value for object fluents."""
+
+    def instantiate(self, mapping: Mapping[Variable, Term]) -> "Undefined":
+        """Return self; undefined contains no variables."""
+        return self
+
+    def __str__(self) -> str:
+        """Get the string representation."""
+        return Symbols.UNDEFINED.value
+
+    def __repr__(self) -> str:
+        """Get an unambiguous string representation."""
+        return "Undefined()"
+
+    def __eq__(self, other) -> bool:
+        """Compare with another object."""
+        return isinstance(other, Undefined)
+
+    def __hash__(self) -> int:
+        """Compute the hash."""
+        return hash(Undefined)
+
+    def __lt__(self, other):
+        """Compare with another object."""
+        if isinstance(other, Undefined):
+            return False
+        return NotImplemented
+
+
+@functools.total_ordering
+class ObjectFunction(Term):
+    """A class for a function term whose value is an object, e.g. (location-of ?p)."""
+
+    def __init__(
+        self,
+        name: namelike,
+        *terms: Term,
+        type_tags: Optional[Collection[namelike]] = None,
+    ) -> None:
+        """Initialize the object function term."""
+        super().__init__(name, type_tags=type_tags)
+        self._terms = tuple(terms)
+
+    @property
+    def terms(self) -> Sequence[Term]:
+        """Get the function arguments."""
+        return self._terms
+
+    @property
+    def arity(self) -> int:
+        """Get the function arity."""
+        return len(self._terms)
+
+    def instantiate(self, mapping: Mapping[Variable, Term]) -> "ObjectFunction":
+        """Instantiate nested terms."""
+        return ObjectFunction(
+            self.name,
+            *(instantiate_term(term, mapping) for term in self.terms),
+            type_tags=self.type_tags,
+        )
+
+    def __call__(self, *terms: Term) -> "ObjectFunction":
+        """Replace the function arguments."""
+        assert_(len(terms) == self.arity, "Wrong number of terms.")
+        return ObjectFunction(self.name, *terms, type_tags=self.type_tags)
+
+    def __str__(self) -> str:
+        """Get the string representation."""
+        if self.arity == 0:
+            return f"({self.name})"
+        return f"({self.name} {' '.join(map(str, self.terms))})"
+
+    def __repr__(self) -> str:
+        """Get an unambiguous string representation."""
+        parts = [self.name, *map(repr, self.terms)]
+        if self.type_tags:
+            parts.append(f"type_tags={sorted(self.type_tags)}")
+        return f"{type(self).__name__}({', '.join(parts)})"
+
+    def __eq__(self, other) -> bool:
+        """Compare with another object."""
+        return (
+            isinstance(other, ObjectFunction)
+            and self.name == other.name
+            and self.terms == other.terms
+            and self.type_tags == other.type_tags
+        )
+
+    def __hash__(self) -> int:
+        """Compute the hash."""
+        return hash((ObjectFunction, self.name, self.terms, self.type_tags))
+
+    def __lt__(self, other):
+        """Compare with another object."""
+        if not isinstance(other, ObjectFunction):
+            return NotImplemented
+        return (self.name, self.terms, sorted(self.type_tags)) < (
+            other.name,
+            other.terms,
+            sorted(other.type_tags),
+        )
 
 
 @cache_hash
@@ -328,6 +430,67 @@ class Assign(BinaryFunction):
         :param operands: the operands.
         """
         super().__init__(*operands)
+
+
+@functools.total_ordering
+class ObjectAssign(Atomic):
+    """Object-fluent assignment: (assign (f ...) value)."""
+
+    SYMBOL = Symbols.ASSIGN
+
+    def __init__(self, function: ObjectFunction, value: Union[Term, Undefined]):
+        """Initialize the object assignment."""
+        self._function = function
+        self._value = value
+
+    @property
+    def function(self) -> ObjectFunction:
+        """Get the assigned object function."""
+        return self._function
+
+    @property
+    def value(self) -> Union[Term, Undefined]:
+        """Get the assigned value."""
+        return self._value
+
+    def instantiate(self, mapping: Mapping[Variable, Term]) -> "ObjectAssign":
+        """Instantiate the function and its value."""
+        function = cast(ObjectFunction, self.function.instantiate(mapping))
+        value: Union[Term, Undefined]
+        if isinstance(self.value, Undefined):
+            value = self.value
+        else:
+            value = instantiate_term(self.value, mapping)
+        return ObjectAssign(function, value)
+
+    def __str__(self) -> str:
+        """Get the string representation."""
+        return f"({self.SYMBOL.value} {self.function} {self.value})"
+
+    def __repr__(self) -> str:
+        """Get the unambiguous string representation."""
+        return f"{type(self).__name__}({repr(self.function)}, {repr(self.value)})"
+
+    def __eq__(self, other) -> bool:
+        """Compare with another object."""
+        return (
+            isinstance(other, ObjectAssign)
+            and self.function == other.function
+            and self.value == other.value
+        )
+
+    def __hash__(self) -> int:
+        """Compute the hash."""
+        return hash((ObjectAssign, self.function, self.value))
+
+    def __lt__(self, other):
+        """Compare with another object."""
+        if not isinstance(other, ObjectAssign):
+            return NotImplemented
+        return (str(self.function), str(self.value)) < (
+            str(other.function),
+            str(other.value),
+        )
 
 
 class ScaleUp(BinaryFunction):
