@@ -37,4 +37,4 @@ jobs:
     - name: Check copyright
       run: uv run tox -e check-copyright
     - name: Dependency check
-      run: uv run tox -e safety
+      run: uv audit --locked --no-dev
