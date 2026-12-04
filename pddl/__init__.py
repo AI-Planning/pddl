@@ -36,12 +36,15 @@ def parse_domain(fn):
     return DomainParser()(dtext)
 
 
-def parse_problem(fn):
+def parse_problem(fn, domain=None):
     from pddl.parser.problem import ProblemParser
 
     with open(fn, "r") as f:
         ptext = f.read()
-    return ProblemParser()(ptext)
+
+    # Domain is optional: it provides Gamma for resolving overloaded
+    # numeric/object constructs in goals
+    return ProblemParser(domain=domain)(ptext)
 
 
 def parse_plan(fn):

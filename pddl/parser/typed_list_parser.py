@@ -13,7 +13,18 @@
 """Utility to handle typed lists."""
 
 import itertools
-from typing import Any, Dict, Generic, List, Optional, Set, Tuple, TypeVar, Union
+from typing import (
+    Any,
+    Dict,
+    FrozenSet,
+    Generic,
+    List,
+    Optional,
+    Set,
+    Tuple,
+    TypeVar,
+    Union,
+)
 
 from pddl.custom_types import name, parse_name, parse_type
 from pddl.helpers.base import check, safe_index
@@ -65,6 +76,26 @@ class TypedListParser(Generic[T]):
                 self._raise_multiple_types_error(item, types_tags)
             type_tag = next(iter(types_tags)) if len(types_tags) == 1 else None
             result[item] = type_tag
+        return result
+
+    def get_typed_list_of_functions(
+        self,
+    ) -> Dict[T, Optional[Union[T, FrozenSet[T]]]]:
+        """
+        Get the function typed list.
+
+        None means the default fluent type, number.
+        A single name means an explicit return type.
+        A frozenset represents (either ...).
+        """
+        result: Dict[T, Optional[Union[T, FrozenSet[T]]]] = {}
+        for item, type_tags in self._item_to_types.items():
+            if len(type_tags) == 0:  # None
+                result[item] = None
+            elif len(type_tags) == 1:  # Single name
+                result[item] = next(iter(type_tags))
+            else:
+                result[item] = frozenset(type_tags)  # (either ...)
         return result
 
     def get_typed_list_of_variables(self) -> Tuple[Tuple[T, Set[T]], ...]:

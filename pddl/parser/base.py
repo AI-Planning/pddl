@@ -32,7 +32,10 @@ class BaseParser(Transformer[Any, T], ABC):
     def __init__(self, *args, **kwargs) -> None:
         """Initialize the parser with the given grammar file."""
         super().__init__(*args, **kwargs)
-        self._transformer = self.transformer_cls()
+
+        # The transformer is created once and resused for every parse
+        # Subclasses w/ mutable symbol tables must reset per-parse state.
+        self._transformer = self._make_transformer()
         self._parser = Lark(
             GRAMMAR_FILE.read_text(),
             parser="lalr",
@@ -40,6 +43,10 @@ class BaseParser(Transformer[Any, T], ABC):
             start=self.start_symbol,
             transformer=self._transformer,
         )
+
+    def _make_transformer(self) -> Transformer[Any, T]:
+        """Create the transformer; subclasses may override to inject state."""
+        return self.transformer_cls()
 
     def __call__(self, text: str) -> T:
         """Call."""

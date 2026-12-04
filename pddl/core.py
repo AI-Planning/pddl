@@ -16,7 +16,18 @@ It contains the class definitions to build and modify PDDL domains or problems.
 """
 
 from textwrap import indent
-from typing import AbstractSet, Collection, Dict, List, Optional, Tuple, cast
+from typing import (
+    AbstractSet,
+    Collection,
+    Dict,
+    FrozenSet,
+    List,
+    Mapping,
+    Optional,
+    Tuple,
+    Union,
+    cast,
+)
 
 from pddl._validation import (
     Functions,
@@ -31,7 +42,7 @@ from pddl.custom_types import namelike, parse_name, to_names, to_types  # noqa: 
 from pddl.durative_action import DurativeAction
 from pddl.formatter import (
     print_constants,
-    print_function_skeleton,
+    print_functions_with_return_types,
     print_predicates_with_types,
     print_types_or_functions_with_parents,
     remove_empty_lines,
@@ -39,12 +50,18 @@ from pddl.formatter import (
 )
 from pddl.helpers.base import assert_, check, ensure, ensure_set
 from pddl.logic.base import And, Formula, is_literal
-from pddl.logic.functions import FunctionExpression, Metric, NumericFunction
-from pddl.logic.predicates import DerivedPredicate, Predicate
+from pddl.logic.functions import EqualTo as FunctionEqualTo
+from pddl.logic.functions import (
+    Metric,
+    NumericFunction,
+    ObjectAssign,
+    ObjectFunction,
+)
+from pddl.logic.predicates import DerivedPredicate, EqualTo, Predicate
 from pddl.logic.temporal import TimedInitialLiteral
 from pddl.logic.terms import Constant, Variable
 from pddl.parser.symbols import Symbols
-from pddl.requirements import Requirements
+from pddl.requirements import Requirements, _extend_domain_requirements
 
 
 class Domain:
@@ -60,7 +77,12 @@ class Domain:
         derived_predicates: Optional[
             Collection[DerivedPredicate]
         ] = None,  # TODO cannot be empty
-        functions: Optional[Collection[FunctionExpression]] = None,
+        functions: Optional[
+            Mapping[
+                Union[NumericFunction, ObjectFunction],
+                Optional[Union[name_type, FrozenSet[name_type]]],
+            ]
+        ] = None,
         actions: Optional[Collection["Action"]] = None,
         durative_actions: Optional[Collection["DurativeAction"]] = None,
     ):
@@ -86,7 +108,7 @@ class Domain:
         self._derived_predicates = ensure_set(derived_predicates)
         self._actions = ensure_set(actions)
         self._durative_actions = ensure_set(durative_actions)
-        self._functions = Functions(functions, self._requirements)
+        self._functions = Functions(functions, self._requirements, types=self._types)
 
         self._check_consistency()
 
@@ -95,6 +117,7 @@ class Domain:
         type_checker = TypeChecker(self._types, self.requirements)
         type_checker.check_type(self._constants)
         type_checker.check_type(self._predicates)
+        type_checker.check_type(self.functions)
         type_checker.check_type(self._actions)
         type_checker.check_type(self._durative_actions)
         _check_types_in_has_terms_objects(self._actions, self._types.all_types)  # type: ignore
@@ -131,7 +154,12 @@ class Domain:
         return self._predicates
 
     @property
-    def functions(self) -> Dict[NumericFunction, Optional[name_type]]:
+    def functions(
+        self,
+    ) -> Dict[
+        Union[NumericFunction, ObjectFunction],
+        Optional[Union[name_type, FrozenSet[name_type]]],
+    ]:
         """Get the functions."""
         return self._functions.raw
 
@@ -181,8 +209,8 @@ class Domain:
         if self.predicates:
             body += f"(:predicates {print_predicates_with_types(self.predicates)})\n"
         if self.functions:
-            body += print_types_or_functions_with_parents(
-                "(:functions", self.functions, ")\n", print_function_skeleton
+            body += (
+                f"(:functions {print_functions_with_return_types(self.functions)})\n"
             )
         body += sort_and_print_collection(
             "",
@@ -325,13 +353,54 @@ class Problem:
         types = Types(domain.types, domain.requirements, skip_checks=True)  # type: ignore
         type_checker = TypeChecker(types, domain.requirements)
         type_checker.check_type(self.objects)
-        type_checker.check_type(self.init)
+
+        # Init equality (= (f) object) is enabled by :object-fluents alone
+        init_type_checker = TypeChecker(
+            types, domain.requirements, require_equality=False
+        )
+        init_type_checker.check_type(self.init)
         type_checker.check_type(self.goal)
+        if self.metric is not None:
+            type_checker.check_type(self.metric)
+
         if any(isinstance(f, TimedInitialLiteral) for f in self.init):
             validate(
                 Requirements.TIMED_INITIAL_LITERALS in domain.requirements,
                 "timed-initial-literals requirement is not specified, but timed initial literals were used.",
             )
+
+        extended_requirements = _extend_domain_requirements(domain.requirements)
+        for init_el in self.init:
+            if isinstance(init_el, FunctionEqualTo):
+                lhs = init_el.operands[0] if init_el.operands else None
+                if (
+                    isinstance(lhs, NumericFunction)
+                    and lhs.name == Symbols.TOTAL_COST.value
+                ):
+                    validate(
+                        Requirements.ACTION_COSTS in domain.requirements,
+                        "action costs requirements is not specified, "
+                        "but total-cost is initialized.",
+                    )
+                else:
+                    validate(
+                        Requirements.NUMERIC_FLUENTS in extended_requirements,
+                        "numeric-fluents requirement is not specified, "
+                        "but numeric fluents are initialized.",
+                    )
+
+            # Object equality may put the ObjectFunction on either side.
+            object_equality = isinstance(init_el, EqualTo) and (
+                isinstance(init_el.left, ObjectFunction)
+                or isinstance(init_el.right, ObjectFunction)
+            )
+
+            if object_equality or isinstance(init_el, ObjectAssign):
+                validate(
+                    Requirements.OBJECT_FLUENTS in extended_requirements,
+                    "object-fluents requirement is not specified, "
+                    "but object fluents are initialized.",
+                )
 
     @property
     def name(self) -> name_type:

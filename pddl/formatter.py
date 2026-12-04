@@ -12,10 +12,10 @@
 
 """Formatting utilities for PDDL domains and problems."""
 
-from typing import Callable, Collection, Dict, List, Optional, TypeVar
+from typing import Callable, Collection, Dict, List, Optional, TypeVar, Union
 
 from pddl.custom_types import name
-from pddl.logic.functions import NumericFunction
+from pddl.logic.functions import NumericFunction, ObjectFunction
 from pddl.logic.terms import Constant
 
 T = TypeVar("T", name, NumericFunction)
@@ -105,7 +105,7 @@ def print_predicates_with_types(predicates: Collection):
     return result.strip()
 
 
-def print_function_skeleton(function: NumericFunction) -> str:
+def print_function_skeleton(function: Union[NumericFunction, ObjectFunction]) -> str:
     """Callable to print a function skeleton with type tags."""
     result = ""
     if function.arity == 0:
@@ -120,6 +120,29 @@ def print_function_skeleton(function: NumericFunction) -> str:
             )
         result += ")"
     return result
+
+
+def format_return_type(return_type) -> Optional[str]:
+    """Format a function return type for the :functions section."""
+    if return_type is None:
+        return None
+    if isinstance(return_type, frozenset):
+        return f"(either {' '.join(sorted(map(str, return_type)))})"
+    return str(return_type)
+
+
+def print_functions_with_return_types(functions: Dict) -> str:
+    """Print the :functions body, grouping by return type."""
+    groups: Dict[Optional[str], List[str]] = {}
+    for function, return_type in functions.items():
+        formatted_type = format_return_type(return_type)
+        groups.setdefault(formatted_type, []).append(print_function_skeleton(function))
+    parts = []
+    for return_type in sorted(key for key in groups if key is not None):
+        parts.append(" ".join(sorted(groups[return_type])) + f" - {return_type}")
+    if None in groups:
+        parts.append(" ".join(sorted(groups[None])))
+    return " ".join(parts)
 
 
 def print_typed_lists(

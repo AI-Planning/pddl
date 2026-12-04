@@ -20,6 +20,7 @@ import pytest
 
 from pddl.action import Action
 from pddl.core import Domain, Problem
+from pddl.custom_types import name
 from pddl.formatter import domain_to_string, problem_to_string
 from pddl.logic import Constant, Variable, constants
 from pddl.logic.base import And, ForallCondition
@@ -30,7 +31,9 @@ from pddl.logic.functions import (
     LesserEqualThan,
     NumericFunction,
     NumericValue,
+    ObjectFunction,
 )
+from pddl.parser.domain import DomainParser
 from pddl.requirements import Requirements
 from tests.conftest import DOMAIN_FILES, PROBLEM_FILES
 
@@ -191,3 +194,15 @@ def test_mixed_case_types_formatting() -> None:
             SpecialCounter - Counter
         )
     )""")
+
+
+def test_object_function_return_type_round_trip() -> None:
+    """Test that an object function return type formats correctly."""
+    domain = Domain(
+        "d",
+        requirements={Requirements.TYPING, Requirements.OBJECT_FLUENTS},
+        types={"t": None},
+        functions={ObjectFunction("loc"): name("t")},
+    )
+
+    assert DomainParser()(domain_to_string(domain)) == domain

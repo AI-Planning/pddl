@@ -71,6 +71,7 @@ DOMAIN_NAMES = [
     "satellite-temporal-satisficing",
     "airport-temporal-time-windows-strips",
     "rovers-time-automatic",
+    "satellite-object-fluent",
 ]
 
 PROBLEM_FILES = list(

@@ -15,11 +15,14 @@
 import copy
 import pickle  # nosec
 import re
+from typing import FrozenSet, cast
 
 import pytest
 
+from pddl._validation import Functions, TypeChecker, Types
 from pddl.action import Action
 from pddl.core import Domain
+from pddl.custom_types import name
 from pddl.durative_action import DurativeAction
 from pddl.exceptions import PDDLValidationError
 from pddl.logic import Constant, Variable
@@ -34,6 +37,8 @@ from pddl.logic.functions import (
     Minus,
     NumericFunction,
     NumericValue,
+    ObjectAssign,
+    ObjectFunction,
     UnaryMinus,
 )
 from pddl.logic.functions import EqualTo as FunctionEqualTo
@@ -428,3 +433,104 @@ def test_domain_with_empty_durative_action_typechecks() -> None:
         durative_actions={action},
     )
     assert domain.durative_actions == {action}
+
+
+def test_object_function_requires_object_return_type() -> None:
+    """Test that a programmatic object function must return an object type."""
+    with pytest.raises(
+        PDDLValidationError, match="object function must have an object return type."
+    ):
+        Domain(
+            "test",
+            requirements={Requirements.TYPING, Requirements.OBJECT_FLUENTS},
+            types={"t": None},
+            functions={ObjectFunction("loc"): None},
+        )
+
+
+def test_numeric_function_requires_number_return_type() -> None:
+    """Test that a programmatic numeric function must return number."""
+    with pytest.raises(
+        PDDLValidationError, match="numeric function must have number return type."
+    ):
+        Domain(
+            "test",
+            requirements={
+                Requirements.TYPING,
+                Requirements.OBJECT_FLUENTS,
+                Requirements.NUMERIC_FLUENTS,
+            },
+            types={"t": None},
+            functions={NumericFunction("f"): name("t")},
+        )
+
+
+def test_object_function_key_type_tags_are_normalized() -> None:
+    """Test that object-function keys take their type tags from the return type."""
+    domain = Domain(
+        "test",
+        requirements={Requirements.TYPING, Requirements.OBJECT_FLUENTS},
+        types={"t": None},
+        functions={ObjectFunction("loc"): name("t")},
+    )
+
+    function = next(iter(domain.functions))
+    assert isinstance(function, ObjectFunction)
+    assert function.type_tags == frozenset({name("t")})
+
+
+def test_type_checker_object_function_requires_object_fluents() -> None:
+    """Test that object function terms require :object-fluents."""
+    checker = TypeChecker(Types(), set())
+    with pytest.raises(
+        PDDLValidationError,
+        match="object-fluents requirement is not specified, but object fluents are used.",
+    ):
+        checker.check_type(ObjectFunction("loc", type_tags={"t"}))
+
+
+def test_type_checker_object_assign_requires_object_fluents() -> None:
+    """Test that an object assignments require :object-fluents."""
+    checker = TypeChecker(Types(), set())
+    with pytest.raises(
+        PDDLValidationError,
+        match="object-fluents requirement is not specified, but object assignment is used.",
+    ):
+        checker.check_type(
+            ObjectAssign(ObjectFunction("loc", type_tags={"t"}), Constant("c"))
+        )
+
+
+def test_type_checker_object_assign_requires_object_target() -> None:
+    """Test that an object assignment target must be an object fluent."""
+    checker = TypeChecker(Types(), {Requirements.OBJECT_FLUENTS})
+    with pytest.raises(
+        PDDLValidationError, match="object assignment target must be an object fluent."
+    ):
+        checker.check_type(
+            ObjectAssign(cast(ObjectFunction, NumericFunction("f")), Constant("c"))
+        )
+
+
+def test_functions_skip_checks_bypasses_validation() -> None:
+    """Test that skip_checs keeps the function table w/o validation."""
+    functions = Functions({NumericFunction("f"): None}, skip_checks=True)
+    assert functions.all_functions == {NumericFunction("f")}
+
+
+def test_functions_normalizes_set_return_type_and_iterates_kinds() -> None:
+    """Test that set return types become frozensets and mixed kinds are checked."""
+    functions = Functions(
+        {
+            NumericFunction("g"): None,
+            ObjectFunction("loc"): cast(FrozenSet[name], {"t"}),
+        },
+        requirements={
+            Requirements.NUMERIC_FLUENTS,
+            Requirements.OBJECT_FLUENTS,
+            Requirements.TYPING,
+        },
+    )
+    object_funcs = [f for f in functions.raw if isinstance(f, ObjectFunction)]
+    assert len(object_funcs) == 1
+    assert object_funcs[0].type_tags == frozenset({"t"})

@@ -42,7 +42,7 @@ def cli(domain_file, problem_file, plan_file, quiet):
     print(domain_to_string(domain))
     if problem_file is None:
         return
-    problem = parse_problem(problem_file)
+    problem = parse_problem(problem_file, domain=domain)
     problem.check(domain)
     print(problem_to_string(problem))
     if plan_file is None:

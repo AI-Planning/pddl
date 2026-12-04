@@ -28,11 +28,17 @@ from pddl.logic.functions import (
     LesserThan,
     Metric,
     NumericFunction,
+    NumericValue,
+    ObjectAssign,
+    ObjectFunction,
+    Plus,
     UnaryMinus,
 )
 from pddl.logic.helpers import constants, variables
-from pddl.logic.predicates import Predicate
+from pddl.logic.predicates import EqualTo, Predicate
 from pddl.logic.temporal import TimedInitialLiteral
+from pddl.logic.terms import Constant
+from pddl.parser.domain import DomainParser
 from pddl.parser.symbols import Symbols
 from pddl.requirements import Requirements
 from tests.conftest import pddl_objects_problems
@@ -222,3 +228,167 @@ def test_pickle_problem_with_timed_initial_literals() -> None:
         goal=p,
     )
     assert pickle.loads(pickle.dumps(problem)) == problem  # nosec
+
+
+def _make_object_fluent_domain(requirements: str) -> Domain:
+    """Build a small domain with one object/numeric fluent."""
+    return DomainParser()(f"""
+    (define (domain test-domain)
+        (:requirements {requirements})
+        (:types t)
+        (:constants c - t)
+        (:predicates (p ?x - t))
+        (:functions (loc) - t)
+    )
+    """)
+
+
+def test_build_goal_object_equality_requires_equality() -> None:
+    """Test that a programmatic object equality in a goal requires :equality."""
+    domain = _make_object_fluent_domain(":typing :object-fluents")
+
+    problem = Problem(
+        name="p",
+        domain_name=domain.name,
+        goal=EqualTo(
+            ObjectFunction("loc", type_tags={"t"}),
+            Constant("c", type_tag="t"),
+        ),
+    )
+
+    with pytest.raises(
+        PDDLValidationError,
+        match="equality requirement is not specified, but equality is used.",
+    ):
+        problem.check(domain)
+
+
+def test_build_init_object_equality_does_not_require_equality() -> None:
+    """Test that programmatic object equality in :init is enabled by :object-fluents."""
+    domain = _make_object_fluent_domain(":typing :object-fluents")
+
+    # should pass since :init object functions do not require :equality
+    # but has to declare :object-functions in domain
+    problem = Problem(
+        name="p",
+        domain_name=domain.name,
+        init=[
+            EqualTo(
+                ObjectFunction("loc", type_tags={"t"}),
+                Constant("c", type_tag="t"),
+            )
+        ],
+        goal=And(),
+    )
+
+    problem.check(domain)
+
+
+def test_build_metric_rejects_object_function() -> None:
+    """Test that a programmatic metric cannot use an object fluent."""
+    domain = _make_object_fluent_domain(":typing :object-fluents")
+
+    # Should fail since we are inserting an object function in metric
+    problem = Problem(
+        name="p",
+        domain_name=domain.name,
+        goal=And(),
+        metric=Metric(
+            ObjectFunction("loc", type_tags={"t"})  # type: ignore[arg-type]
+        ),
+    )
+
+    with pytest.raises(
+        PDDLValidationError,
+        match="object fluent cannot be used in a metric expression.",
+    ):
+        problem.check(domain)
+
+
+def test_build_metric_rejects_nested_object_function() -> None:
+    """Test that a programmatic metric rejects object fluents nested in arithmetic."""
+    domain = _make_object_fluent_domain(":typing :object-fluents")
+
+    problem = Problem(
+        name="p",
+        domain_name=domain.name,
+        goal=And(),
+        metric=Metric(
+            Plus(
+                ObjectFunction("loc", type_tags={"t"}),  # type: ignore[arg-type]
+                NumericValue(1),
+            )
+        ),
+    )
+
+    with pytest.raises(
+        PDDLValidationError,
+        match="object fluent cannot be used in a metric expression.",
+    ):
+        problem.check(domain)
+
+
+def test_build_numeric_equality_rejects_object_function() -> None:
+    """Test that a programmatic numeric equality cannot contain an object fluent."""
+    domain = _make_object_fluent_domain(":typing :object-fluents :numeric-fluents")
+    # (= (loc) 1) should fail since loc is an object function
+    problem = Problem(
+        name="p",
+        domain_name=domain.name,
+        init=[
+            FunctionEqualTo(
+                ObjectFunction("loc", type_tags={"t"}),  # type: ignore[arg-type]
+                NumericValue(1),
+            )
+        ],
+        goal=And(),
+    )
+
+    with pytest.raises(
+        PDDLValidationError, match="object term cannot be used in a numeric expression."
+    ):
+        problem.check(domain)
+
+    domain = _make_object_fluent_domain(":typing :object-fluents :numeric-fluents")
+    # (= (loc) c) should fail since `c` is a Constant
+    problem = Problem(
+        name="p",
+        domain_name=domain.name,
+        init=[
+            FunctionEqualTo(
+                NumericFunction("loc"),
+                Constant("c", type_tag="t"),  # type: ignore[arg-type]
+            )
+        ],
+        goal=And(),
+    )
+
+    with pytest.raises(
+        PDDLValidationError,
+        match="object term cannot be used in a numeric expression.",
+    ):
+        problem.check(domain)
+
+
+def test_build_object_assignment_rejects_numeric_value() -> None:
+    """Test that a programmatic object assignment cannot use a numeric value."""
+    domain = _make_object_fluent_domain(":typing :object-fluents")
+
+    # (assign (loc) 1) should fail since assign is assigned to LHS object function
+    problem = Problem(
+        name="p",
+        domain_name=domain.name,
+        init=[
+            ObjectAssign(
+                ObjectFunction("loc", type_tags={"t"}),
+                NumericValue(1),  # type: ignore[arg-type]
+            )
+        ],
+        goal=And(),
+    )
+
+    with pytest.raises(
+        PDDLValidationError,
+        match="numeric expression cannot be used as an object value.",
+    ):
+        problem.check(domain)

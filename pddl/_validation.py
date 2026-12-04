@@ -15,7 +15,18 @@
 import functools
 import types
 from collections.abc import Iterable
-from typing import AbstractSet, Collection, Dict, Optional, Set, Tuple, cast
+from typing import (
+    AbstractSet,
+    Collection,
+    Dict,
+    FrozenSet,
+    Mapping,
+    Optional,
+    Set,
+    Tuple,
+    Union,
+    cast,
+)
 
 from pddl.action import Action
 from pddl.durative_action import DurativeAction
@@ -34,10 +45,13 @@ from pddl.logic.effects import Forall, When
 from pddl.logic.functions import (
     BinaryFunction,
     DurationVariable,
-    FunctionExpression,
+    Metric,
     NumericFunction,
     NumericValue,
+    ObjectAssign,
+    ObjectFunction,
     UnaryMinus,
+    Undefined,
 )
 from pddl.logic.predicates import DerivedPredicate, EqualTo
 from pddl.logic.temporal import (
@@ -47,7 +61,7 @@ from pddl.logic.temporal import (
     TimedEffect,
     TimedInitialLiteral,
 )
-from pddl.logic.terms import Term
+from pddl.logic.terms import Constant, Term, Variable
 from pddl.parser.symbols import Symbols
 from pddl.requirements import Requirements, _extend_domain_requirements
 
@@ -96,6 +110,19 @@ def _check_types_in_has_terms_objects(
                 f"type {repr(type_tag)} of term {repr(term)} in atomic expression "
                 f"{repr(has_terms)} is not in available types {all_types}"
             )
+
+
+def _check_metric_expression(expression) -> None:
+    """Check that object fluents are not in a metric expression."""
+    if isinstance(expression, ObjectFunction):
+        raise PDDLValidationError(
+            "object fluent cannot be used in a metric expression."
+        )
+    if isinstance(expression, BinaryFunction):
+        for operand in expression.operands:
+            _check_metric_expression(operand)
+    elif isinstance(expression, UnaryMinus):
+        _check_metric_expression(expression.operand)
 
 
 class Types:
@@ -206,11 +233,16 @@ class TypeChecker:
     """Implementation of a type checker for domains and problems."""
 
     def __init__(
-        self, types: Types, requirements: Optional[AbstractSet[Requirements]] = None
+        self,
+        types: Types,
+        requirements: Optional[AbstractSet[Requirements]] = None,
+        *,
+        require_equality: bool = True,
     ) -> None:
         """Initialize the type checker."""
         self._types = types
         self._requirements = ensure_set(requirements)
+        self._require_equality = require_equality
 
     @property
     def has_typing(self) -> bool:
@@ -229,10 +261,20 @@ class TypeChecker:
         self, type_tags: Collection[name_type], what: str
     ) -> None:
         """Check that the types are available in the domain."""
-        if not self._types.all_types.issuperset(type_tags):
+        available = self._types.all_types | {name_type(Symbols.OBJECT.value)}
+        if not available.issuperset(type_tags):
             raise PDDLValidationError(
                 f"types {sorted(type_tags)} of {what} are not in available types {self._types.all_types}"
             )
+
+    @staticmethod
+    def _check_numeric_operands(operands) -> None:
+        """Reject object terms used where numeric operands are required."""
+        for operand in operands:
+            if isinstance(operand, (Constant, Variable, ObjectFunction, Undefined)):
+                raise PDDLValidationError(
+                    "object term cannot be used in a numeric expression."
+                )
 
     @functools.singledispatchmethod  # type: ignore
     def check_type(self, obj: object):
@@ -262,6 +304,45 @@ class TypeChecker:
         self.check_type(function.terms)
 
     @check_type.register
+    def _(self, function: ObjectFunction) -> None:
+        """Check object function terms and return type tags."""
+        if Requirements.OBJECT_FLUENTS not in _extend_domain_requirements(
+            self._requirements
+        ):
+            raise PDDLValidationError(
+                "object-fluents requirement is not specified, but object fluents are used."
+            )
+        self.check_type(function.terms)
+        self._check_typing_requirement(function.type_tags)
+        self._check_types_are_available(function.type_tags, f"function {function!r}")
+
+    @check_type.register
+    def _(self, effect: ObjectAssign) -> None:
+        """Check an object assignment effect."""
+        if Requirements.OBJECT_FLUENTS not in _extend_domain_requirements(
+            self._requirements
+        ):
+            raise PDDLValidationError(
+                "object-fluents requirement is not specified, but "
+                "object assignment is used."
+            )
+        if not isinstance(effect.function, ObjectFunction):
+            raise PDDLValidationError(
+                "object assignment target must be an object fluent."
+            )
+        if not isinstance(effect.value, (Term, Undefined)):
+            raise PDDLValidationError(
+                "numeric expression cannot be used as an object value."
+            )
+        self.check_type(effect.function)
+        self.check_type(effect.value)
+
+    @check_type.register
+    def _(self, _: Undefined) -> None:
+        """Undefined has no types to check."""
+        return None
+
+    @check_type.register
     def _(self, _: NumericValue) -> None:
         """Check types annotations of a PDDL numeric value operator."""
         return None
@@ -274,16 +355,24 @@ class TypeChecker:
     @check_type.register
     def _(self, binary_function: BinaryFunction) -> None:
         """Check types annotations of a PDDL numeric binary operator."""
+        self._check_numeric_operands(binary_function.operands)
         self.check_type(binary_function.operands)
 
     @check_type.register
     def _(self, unary_minus: UnaryMinus) -> None:
         """Check types annotations of a PDDL numeric unary operator."""
+        self._check_numeric_operands([unary_minus.operand])
         self.check_type(unary_minus.operand)
 
     @check_type.register
     def _(self, equal_to: EqualTo) -> None:
         """Check types annotations of a PDDL equal-to atomic formula."""
+        if self._require_equality:
+            validate(
+                Requirements.EQUALITY
+                in _extend_domain_requirements(self._requirements),
+                "equality requirement is not specified, but equality is used.",
+            )
         self.check_type(equal_to.left)
         self.check_type(equal_to.right)
 
@@ -374,68 +463,147 @@ class TypeChecker:
         self.check_type(action.condition)
         self.check_type(action.effect)
 
+    @check_type.register
+    def _(self, metric: Metric) -> None:
+        """Check a PDDL metric expression."""
+        _check_metric_expression(metric.expression)
+        self.check_type(metric.expression)
+
 
 class Functions:
-    """A class for representing and managing the numeric functions available in a PDDL Domain."""
+    """A class for representing and managing the numeric and object functions available in a PDDL Domain."""
 
     def __init__(
         self,
-        functions: Optional[Collection[FunctionExpression]] = None,
+        functions: Optional[
+            Mapping[
+                Union[NumericFunction, ObjectFunction],
+                Optional[Union[name_type, FrozenSet[name_type]]],
+            ]
+        ] = None,
         requirements: Optional[AbstractSet[Requirements]] = None,
         skip_checks: bool = False,
+        *,
+        types: Optional[Types] = None,
     ) -> None:
         """Initialize the Functions object."""
         self._functions = ensure(functions, dict())
-        self._all_function = self._get_all_functions()
 
         if not skip_checks:
-            self._check_total_cost(self._functions, ensure_set(requirements))
+            self._check_function_kinds(self._functions)
+            self._functions = self._normalize_function_types(self._functions)
+            self._check_requirements(self._functions, ensure_set(requirements))
+            self._check_return_types(self._functions, types)
+        self._all_function = set(self._functions)
+
+    @classmethod
+    def _check_function_kinds(cls, function_dict) -> None:
+        """Check that each function has a return type matching its kind."""
+        for function, return_type in function_dict.items():
+            # Object function MUST have a return type
+            if isinstance(function, ObjectFunction):
+                validate(
+                    return_type is not None and str(return_type).lower() != "number",
+                    "object function must have an object return type.",
+                )
+            # Numeric function does not have to have a return type
+            elif isinstance(function, NumericFunction):
+                validate(
+                    return_type is None or str(return_type).lower() == "number",
+                    "numeric function must have number return type.",
+                )
+
+    @classmethod
+    def _normalize_function_types(cls, function_dict):
+        """Make object-function keys and set-valued return types canonical."""
+        normalized = {}
+        for function, return_type in function_dict.items():
+            if isinstance(return_type, set):
+                return_type = frozenset(return_type)
+            if isinstance(function, ObjectFunction):
+                type_tags = (
+                    return_type if isinstance(return_type, frozenset) else {return_type}
+                )
+                function = ObjectFunction(
+                    function.name,
+                    *function.terms,
+                    type_tags=type_tags,
+                )
+            normalized[function] = return_type
+        return normalized
 
     @property
-    def raw(self) -> Dict[NumericFunction, Optional[name_type]]:
+    def raw(
+        self,
+    ) -> Dict[
+        Union[NumericFunction, ObjectFunction],
+        Optional[Union[name_type, FrozenSet[name_type]]],
+    ]:
         """Get the raw functions' dictionary."""
         return self._functions
 
     @property
-    def all_functions(self) -> Set[NumericFunction]:
+    def all_functions(self) -> Set[Union[NumericFunction, ObjectFunction]]:
         """Get all available functions."""
         return self._all_function
 
-    def _get_all_functions(self) -> Set[NumericFunction]:
-        """Get all function supported by the domain."""
-        if self._functions is None:
-            return set()
-        result = set(self._functions.keys()) | set(self._functions.values())
-        result.discard(None)
-        return cast(Set[NumericFunction], result)
-
     @classmethod
-    def _check_total_cost(
+    def _check_requirements(
         cls,
-        function_dict: Dict[NumericFunction, Optional[name_type]],
+        function_dict,
         requirements: AbstractSet[Requirements],
     ) -> None:
-        """Check consistency of total-cost function with the requirements."""
-        if bool(function_dict):
-            if any(f.name == Symbols.TOTAL_COST.value for f in {*function_dict}):
+        """Check function requirements."""
+        extended = _extend_domain_requirements(requirements)
+
+        for function in function_dict:
+            if isinstance(function, ObjectFunction):
                 validate(
-                    Requirements.ACTION_COSTS in requirements,
-                    f"action costs requirement is not specified, but the {Symbols.TOTAL_COST.value} "
-                    f"function is specified.",
+                    Requirements.OBJECT_FLUENTS in extended,
+                    "object-fluents requirement is not specified, "
+                    "but object fluents are specified.",
                 )
-                if any(
-                    isinstance(f, FunctionExpression)
-                    and not f.name == Symbols.TOTAL_COST.value
-                    for f in function_dict.keys()
-                ):
-                    validate(
-                        Requirements.NUMERIC_FLUENTS
-                        in _extend_domain_requirements(requirements),
-                        "numeric-fluents requirement is not specified, but numeric fluents are specified.",
-                    )
-            else:
                 validate(
-                    Requirements.NUMERIC_FLUENTS
-                    in _extend_domain_requirements(requirements),
-                    "numeric-fluents requirement is not specified, but numeric fluents are specified.",
+                    Requirements.TYPING in extended,
+                    "typing requirement is not specified, "
+                    "but object fluents are specified.",
+                )
+            elif isinstance(function, NumericFunction):
+                if function.name == Symbols.TOTAL_COST.value:
+                    validate(
+                        Requirements.ACTION_COSTS in requirements,
+                        "action costs requirement is not specified, "
+                        f"but the {Symbols.TOTAL_COST.value} function "
+                        "is specified.",
+                    )
+                else:
+                    validate(
+                        Requirements.NUMERIC_FLUENTS in extended,
+                        "numeric-fluents requirement is not specified, "
+                        "but numeric fluents are specified.",
+                    )
+
+    @classmethod
+    def _check_return_types(cls, function_dict, types) -> None:
+        """Check function return types against the domain types."""
+        if types is None:
+            return
+
+        available = set(types.all_types) | {name_type(Symbols.OBJECT.value)}
+
+        for return_type in function_dict.values():
+            if return_type is None:
+                continue
+            if isinstance(return_type, frozenset):
+                for type_name in return_type:
+                    validate(
+                        type_name in available,
+                        f"function return type {type_name!r} is not "
+                        f"in available types {available}",
+                    )
+            elif str(return_type).lower() != "number":
+                validate(
+                    return_type in available,
+                    f"function return type {return_type!r} is not "
+                    f"in available types {available}",
                 )

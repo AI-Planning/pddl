@@ -18,6 +18,7 @@ import pytest
 from pytest_lazy_fixtures import lf as lazy_fixture  # type: ignore  # noqa
 
 from pddl.core import Domain, Problem
+from pddl.parser.problem import ProblemParser
 from tests.conftest import (
     BLOCKSWORLD_FILES,
     BLOCKSWORLD_FOND_FILES,
@@ -29,9 +30,16 @@ from tests.conftest import (
 @pytest.mark.parametrize("pddl_file", PROBLEM_FILES)
 def test_problem_parser(domain_parser, problem_parser, pddl_file: Path):
     """Test problem parsing and validation works for all the fixtures."""
-    problem = problem_parser(pddl_file.read_text())
     domain_file = pddl_file.parent / "domain.pddl"
     domain = domain_parser(domain_file.read_text())
+
+    # parse problem by itself
+    problem_standalone = problem_parser(pddl_file.read_text())
+    assert isinstance(problem_standalone, Problem)
+
+    # cross-check problem on domain
+    problem = ProblemParser(domain=domain)(pddl_file.read_text())
+    assert isinstance(problem, Problem)
     problem.check(domain)
 
 
