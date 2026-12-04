@@ -15,9 +15,11 @@
 import copy
 import pickle  # nosec
 import re
+from typing import FrozenSet, cast
 
 import pytest
 
+from pddl._validation import Functions, TypeChecker, Types
 from pddl.action import Action
 from pddl.core import Domain
 from pddl.custom_types import name
@@ -35,6 +37,7 @@ from pddl.logic.functions import (
     Minus,
     NumericFunction,
     NumericValue,
+    ObjectAssign,
     ObjectFunction,
     UnaryMinus,
 )
@@ -474,3 +477,60 @@ def test_object_function_key_type_tags_are_normalized() -> None:
     function = next(iter(domain.functions))
     assert isinstance(function, ObjectFunction)
     assert function.type_tags == frozenset({name("t")})
+
+
+def test_type_checker_object_function_requires_object_fluents() -> None:
+    """Test that object function terms require :object-fluents."""
+    checker = TypeChecker(Types(), set())
+    with pytest.raises(
+        PDDLValidationError,
+        match="object-fluents requirement is not specified, but object fluents are used.",
+    ):
+        checker.check_type(ObjectFunction("loc", type_tags={"t"}))
+
+
+def test_type_checker_object_assign_requires_object_fluents() -> None:
+    """Test that an object assignments require :object-fluents."""
+    checker = TypeChecker(Types(), set())
+    with pytest.raises(
+        PDDLValidationError,
+        match="object-fluents requirement is not specified, but object assignment is used.",
+    ):
+        checker.check_type(
+            ObjectAssign(ObjectFunction("loc", type_tags={"t"}), Constant("c"))
+        )
+
+
+def test_type_checker_object_assign_requires_object_target() -> None:
+    """Test that an object assignment target must be an object fluent."""
+    checker = TypeChecker(Types(), {Requirements.OBJECT_FLUENTS})
+    with pytest.raises(
+        PDDLValidationError, match="object assignment target must be an object fluent."
+    ):
+        checker.check_type(
+            ObjectAssign(cast(ObjectFunction, NumericFunction("f")), Constant("c"))
+        )
+
+
+def test_functions_skip_checks_bypasses_validation() -> None:
+    """Test that skip_checs keeps the function table w/o validation."""
+    functions = Functions({NumericFunction("f"): None}, skip_checks=True)
+    assert functions.all_functions == {NumericFunction("f")}
+
+
+def test_functions_normalizes_set_return_type_and_iterates_kinds() -> None:
+    """Test that set return types become frozensets and mixed kinds are checked."""
+    functions = Functions(
+        {
+            NumericFunction("g"): None,
+            ObjectFunction("loc"): cast(FrozenSet[name], {"t"}),
+        },
+        requirements={
+            Requirements.NUMERIC_FLUENTS,
+            Requirements.OBJECT_FLUENTS,
+            Requirements.TYPING,
+        },
+    )
+    object_funcs = [f for f in functions.raw if isinstance(f, ObjectFunction)]
+    assert len(object_funcs) == 1
+    assert object_funcs[0].type_tags == frozenset({"t"})

@@ -12,11 +12,16 @@
 
 """This module contains tests for PDDL functions."""
 
+from typing import cast
+
 import pytest
 
+from pddl._validation import TypeChecker, Types
+from pddl.exceptions import PDDLValidationError
 from pddl.logic.base import And, Or
 from pddl.logic.functions import (
     Divide,
+    FunctionExpression,
     Metric,
     Minus,
     NumericFunction,
@@ -31,6 +36,7 @@ from pddl.logic.functions import (
 from pddl.logic.helpers import constants, variables
 from pddl.logic.predicates import Predicate
 from pddl.parser.symbols import Symbols
+from pddl.requirements import Requirements
 
 
 class TestNumericFunction:
@@ -409,3 +415,51 @@ def test_numeric_function_instantiate_nested_object_function() -> None:
         "distance",
         ObjectFunction("loc-of", a, type_tags={"location"}),
     )
+
+
+def test_metric_expression_with_safe_operands_passes() -> None:
+    """Test that a metric without object fluents passes validation."""
+    checker = TypeChecker(Types(), {Requirements.NUMERIC_FLUENTS})
+    checker.check_type(Metric(Plus(NumericFunction("f"), NumericValue(1))))
+
+
+def _metric_checker() -> TypeChecker:
+    return TypeChecker(
+        Types(),
+        {
+            Requirements.NUMERIC_FLUENTS,
+            Requirements.OBJECT_FLUENTS,
+            Requirements.TYPING,
+        },
+    )
+
+
+def test_metric_expression_rejects_nested_object_fluent() -> None:
+    """Test that an object fluent nested in a binary metric expression is rejected."""
+    with pytest.raises(
+        PDDLValidationError,
+        match="object fluent cannot be used in a metric expression.",
+    ):
+        _metric_checker().check_type(
+            Metric(
+                Plus(
+                    NumericFunction("f"),
+                    cast(FunctionExpression, ObjectFunction("loc", type_tags={"t"})),
+                )
+            )
+        )
+
+
+def test_metric_expression_rejects_object_fluent_under_unary_minus() -> None:
+    """Test that an object fluent under unary minus in a metric is rejected."""
+    with pytest.raises(
+        PDDLValidationError,
+        match="object fluent cannot be used in a metric expression.",
+    ):
+        _metric_checker().check_type(
+            Metric(
+                UnaryMinus(
+                    cast(FunctionExpression, ObjectFunction("loc", type_tags={"t"}))
+                )
+            )
+        )

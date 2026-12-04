@@ -735,7 +735,8 @@ class DomainTransformer(Transformer[Any, Domain]):
 
     def _raise_typed_list_parsing_error(self, args, exception) -> PDDLParsingError:
         string_list = [
-            str(arg) if isinstance(arg, str) else list(map(str, arg)) for arg in args
+            list(map(str, arg)) if isinstance(arg, (list, tuple)) else str(arg)
+            for arg in args
         ]
         return PDDLParsingError(
             f"error while parsing tokens {string_list}: {str(exception)}"

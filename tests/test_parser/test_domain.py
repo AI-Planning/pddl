@@ -30,8 +30,10 @@ from pddl.logic.effects import Forall, When
 from pddl.logic.functions import (
     Assign,
     BinaryFunction,
+    Divide,
     DurationVariable,
     GreaterEqualThan,
+    GreaterThan,
     Increase,
     Minus,
     NumericFunction,
@@ -2342,3 +2344,127 @@ def test_resolver_assignment_guards() -> None:
         transformer._resolver.resolve_assignment(
             "mul", NumericFunction("f"), NumericValue(1)
         )
+
+
+def test_assignment_value_division_is_parsed() -> None:
+    """Test that division is supported inside an assignment value."""
+    domain_str = dedent("""
+    (define (domain test)
+        (:requirements :strips :typing :numeric-fluents)
+        (:types t)
+        (:predicates (p))
+        (:functions (f))
+        (:action act
+            :parameters ()
+            :precondition (p)
+            :effect (assign (f) (/ 4 2)))
+    )
+    """)
+    effect = next(iter(DomainParser()(domain_str).actions)).effect
+    assert isinstance(effect, Assign)
+    assert isinstance(effect.operands[1], Divide)
+
+
+def test_comparison_requires_numeric_fluents() -> None:
+    """Test that a numeric comparison requires :numeric-fluents."""
+    domain_str = dedent("""
+    (define (domain test)
+        (:requirements :strips :typing)
+        (:types t) (:predicates (p)) (:functions (f))
+        (:action act
+            :parameters ()
+            :precondition (> (f) 0)
+            :effect (p))
+    )
+    """)
+    with pytest.raises(PDDLMissingRequirementError, match=":numeric-fluents"):
+        DomainParser()(domain_str)
+
+
+def test_f_head_rejects_object_fluent_in_numeric_comparison() -> None:
+    """Test that an object fluent used as an f-head is rejected."""
+    domain_str = dedent("""
+    (define (domain test)
+        (:requirements :strips :typing :numeric-fluents :object-fluents)
+        (:types t) (:predicates (p))
+        (:functions (loc) - t (f) - number)
+        (:action act
+            :parameters ()
+            :precondition (> (loc) 1)
+            :effect (p))
+    )
+    """)
+    with pytest.raises(
+        PDDLParsingError,
+        match="Object fluent 'loc' cannot be used in a numeric expression.",
+    ):
+        DomainParser()(domain_str)
+
+
+def test_f_head_bare_zero_arity_function_in_comparison() -> None:
+    """Test that a bare 0-arity function is accepted as an f-head."""
+    domain_str = dedent("""
+    (define (domain test)
+        (:requirements :strips :typing :numeric-fluents)
+        (:types t) (:predicates (p)) (:functions (f))
+        (:action act
+            :parameters ()
+            :precondition (> f 0)
+            :effect (p))
+    )
+    """)
+    domain = DomainParser()(domain_str)
+    assert isinstance(next(iter(domain.actions)).precondition, GreaterThan)
+
+
+def test_function_duplicate_declaration_raises_parsing_error() -> None:
+    """Test that duplicate function declaration are reported as parsing errors."""
+    domain_str = dedent("""
+    (define (domain test)
+        (:requirements :strips :typing)
+        (:types t) (:predicates (p))
+        (:functions (f) (f))
+    )
+    """)
+    with pytest.raises(PDDLParsingError, match="duplicate name"):
+        DomainParser()(domain_str)
+
+
+def test_derived_predicate_updates_numeric_function_terms() -> None:
+    """Test that type tags propagate into numeric function terms of a derived predicate."""
+    domain_str = dedent("""
+    (define (domain test)
+        (:requirements :strips :typing :numeric-fluents)
+        (:types mytype)
+        (:predicates (P ?v - mytype) (Q ?v))
+        (:functions (cost ?x - mytype))
+        (:derived (P ?v)
+            (> (cost ?v) 0))
+    )
+    """)
+    axiom = next(iter(DomainParser()(domain_str).derived_predicates))
+    condition = axiom.condition
+    assert isinstance(condition, GreaterThan)
+    numeric_func = condition.operands[0]
+    assert isinstance(numeric_func, NumericFunction)
+    assert numeric_func.terms[0].type_tags == {"mytype"}
+
+
+def test_derived_predicate_updates_object_function_terms() -> None:
+    """Test that type tags propagate into object function terms of a derived predicate."""
+    domain_str = dedent("""
+    (define (domain test)
+        (:requirements :strips :typing :object-fluents :equality)
+        (:types mytype)
+        (:predicates (P ?v - mytype) (Q ?v))
+        (:functions (loc ?x - mytype) - mytype)
+        (:derived (P ?v)
+            (= (loc ?v) ?v))
+    )
+    """)
+    axiom = next(iter(DomainParser()(domain_str).derived_predicates))
+    condition = axiom.condition
+    assert isinstance(condition, EqualTo)
+    object_func = condition.left
+    assert isinstance(object_func, ObjectFunction)
+    assert object_func.terms[0].type_tags == {"mytype"}
